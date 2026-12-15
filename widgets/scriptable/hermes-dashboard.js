@@ -10,11 +10,12 @@
 // widget, choose this script and put the same URL in its Parameter (or leave it empty: FEED_URL
 // serves).
 //
-// Each address has its own key and its own cache, named by a digest of its origin and path
-// (without the query): a key goes only to the address it was given for, and a widget draws only
-// its own address's document. A new address (a quick tunnel's, which changes when the tunnel
-// restarts) has no key yet: the widget says "no key"; put the URL in FEED_URL and run the script
-// in the app, and it asks for the key of that address.
+// Each address has its own key and its own cache, named by the SHA-256 of its origin and path
+// (without the query), 64 hex digits, so no other address can be made to share them: a key goes
+// only to the address it was given for, and a widget draws only its own address's document. A
+// new address (a quick tunnel's, which changes when the tunnel restarts) has no key yet: the
+// widget says "no key"; put the URL in FEED_URL and run the script in the app, and it asks for
+// the key of that address.
 //
 // The script asks iOS for a refresh 5 minutes after each run, or at the moment the data turns
 // stale when that is sooner; iOS decides when it comes, for a widget seen often every 15 to 60
@@ -79,7 +80,8 @@ async function main() {
 // ---- The address, the key, the feed and the cache
 
 // The Keychain entry and the cache file of an address: each address its own, so a key never
-// goes to another address and a widget never draws another feed's document.
+// goes to another address and a widget never draws another feed's document. The digest is
+// SHA-256 (`digestOf`, at the end of the script).
 function namesOf(url) {
   const digest = digestOf(addressOf(url));
   return { digest, key: `${KEY_PREFIX}-${digest}`, cache: `${CACHE_PREFIX}-${digest}.json` };
@@ -91,16 +93,6 @@ function addressOf(url) {
   const bare = url.split(/[?#]/)[0];
   const at = bare.indexOf("/", bare.indexOf("//") + 2);
   return at < 0 ? bare.toLowerCase() : bare.slice(0, at).toLowerCase() + bare.slice(at);
-}
-
-// FNV-1a (32 bits) over the text's UTF-16 code units, as 8 hex digits: a stable name, not a
-// secret. Scriptable's API has no hash of its own.
-function digestOf(text) {
-  let hash = 0x811c9dc5;
-  for (let i = 0; i < text.length; i += 1) {
-    hash = Math.imul(hash ^ text.charCodeAt(i), 0x01000193) >>> 0;
-  }
-  return hash.toString(16).padStart(8, "0");
 }
 
 async function askForKey(message, names) {
@@ -401,6 +393,102 @@ function cronText(cron) {
   if (CRON_WORDS[cron.state]) return `Cron ${CRON_WORDS[cron.state]}`;
   const active = `Cron ${cron.active || 0} active`;
   return cron.failing > 0 ? `${active} · ${cron.failing} failing` : active;
+}
+
+// ---- SHA-256 (FIPS 180-4), the name of an address: Scriptable's API has no hash of its own, and
+// a short one can be made to collide (a second address picked to share the first one's key).
+
+// The round constants and the initial hash value (FIPS 180-4, 4.2.2 and 5.3.3).
+const SHA256_K = [
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+];
+const SHA256_INIT = [
+  0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+];
+
+// SHA-256 of the text's UTF-8 bytes, as 64 hex digits.
+function digestOf(text) {
+  const words = paddedWords(utf8Bytes(text));
+  const hash = SHA256_INIT.slice();
+  for (let at = 0; at < words.length; at += 16) compress(hash, words.slice(at, at + 16));
+  return hash.map((word) => (word >>> 0).toString(16).padStart(8, "0")).join("");
+}
+
+// The UTF-8 bytes of a string of UTF-16 code units, by hand: encodeURIComponent throws on a lone
+// surrogate, which here is U+FFFD, as TextEncoder writes it.
+function utf8Bytes(text) {
+  const bytes = [];
+  for (let i = 0; i < text.length; i += 1) {
+    let code = text.codePointAt(i);
+    if (code > 0xffff) i += 1; // a surrogate pair: one code point, two units
+    else if (code >= 0xd800 && code <= 0xdfff) code = 0xfffd; // a lone surrogate
+    if (code < 0x80) bytes.push(code);
+    else if (code < 0x800) bytes.push(0xc0 | (code >> 6), 0x80 | (code & 0x3f));
+    else if (code < 0x10000) bytes.push(0xe0 | (code >> 12), ...tail(code, 2));
+    else bytes.push(0xf0 | (code >> 18), ...tail(code, 3));
+  }
+  return bytes;
+}
+
+// The last `count` bytes of a code point's UTF-8: six bits each, high bits first.
+function tail(code, count) {
+  const out = [];
+  for (let shift = (count - 1) * 6; shift >= 0; shift -= 6) {
+    out.push(0x80 | ((code >> shift) & 0x3f));
+  }
+  return out;
+}
+
+// The bytes as 32-bit big-endian words, padded (FIPS 180-4, 5.1.1): a 1 bit, zeros to 448 bits
+// of the last block, then the length in bits as 64 bits.
+function paddedWords(bytes) {
+  const length = bytes.length;
+  const words = new Array((((length + 8) >> 6) + 1) * 16).fill(0);
+  bytes.forEach((byte, i) => {
+    words[i >> 2] |= byte << (24 - (i % 4) * 8);
+  });
+  words[length >> 2] |= 0x80 << (24 - (length % 4) * 8);
+  words[words.length - 2] = Math.floor(length / 0x20000000); // the bit length's high word
+  words[words.length - 1] = (length * 8) | 0;
+  return words;
+}
+
+// One 16-word block into the running hash (FIPS 180-4, 6.2.2); all sums modulo 2^32.
+function compress(hash, block) {
+  const w = schedule(block);
+  let [a, b, c, d, e, f, g, h] = hash;
+  for (let t = 0; t < 64; t += 1) {
+    const s1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+    const t1 = (h + s1 + ((e & f) ^ (~e & g)) + SHA256_K[t] + w[t]) | 0;
+    const s0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+    const t2 = (s0 + ((a & b) ^ (a & c) ^ (b & c))) | 0;
+    [h, g, f, e, d, c, b, a] = [g, f, e, (d + t1) | 0, c, b, a, (t1 + t2) | 0];
+  }
+  [a, b, c, d, e, f, g, h].forEach((word, i) => {
+    hash[i] = (hash[i] + word) | 0;
+  });
+}
+
+// The block's 64-word message schedule (FIPS 180-4, 6.2.2 step 1).
+function schedule(block) {
+  const w = block.slice();
+  for (let t = 16; t < 64; t += 1) {
+    const s0 = rotr(w[t - 15], 7) ^ rotr(w[t - 15], 18) ^ (w[t - 15] >>> 3);
+    const s1 = rotr(w[t - 2], 17) ^ rotr(w[t - 2], 19) ^ (w[t - 2] >>> 10);
+    w[t] = (w[t - 16] + s0 + w[t - 7] + s1) | 0;
+  }
+  return w;
+}
+
+function rotr(x, n) {
+  return (x >>> n) | (x << (32 - n));
 }
 
 await main();

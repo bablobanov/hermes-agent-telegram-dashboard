@@ -472,8 +472,10 @@ the system's light or dark).
    `https`
 
 The key is kept per address, and so is the cache: the Keychain entry is
-`hermes-dashboard-feed-key-` and a digest of the address's origin and path, without the query
-(the cache file in Scriptable's Library is named the same way). A widget sends a key only to the
+`hermes-dashboard-feed-key-` and the SHA-256 of the address's origin and path, without the query,
+as 64 hex digits (the cache file in Scriptable's Library, `hermes-dashboard-feed-<the same>.json`,
+holds that digest with the document and is read only for it). SHA-256 keeps another address from
+being made to share the name, and so the key or the cache. A widget sends a key only to the
 address it was given for and draws only its own address's last document, so two widgets on two
 feeds never mix keys or data. A widget whose address has no key yet says `⚠ No data` and
 `no key`: a new address, a quick tunnel's after the tunnel restarts among them, asks for its key

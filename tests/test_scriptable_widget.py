@@ -23,9 +23,10 @@ its mark muted, never green, and a document with no moment is never old; without
 ``⚠ No data`` and the reason class, never the URL; no key over plain ``http``, and no redirect
 followed (the stub models ``Request.onRedirect`` as the docs say); in the app a missing key, or a
 404, is asked for and kept in the Keychain. Codex C1: the key and the cache are an address's own,
-named by a digest of its origin and path (``digest``): two widgets of one phone, sharing its
-Keychain and its Library (the stub's ``steps``), never send one address's key to the other nor
-draw the other's document.
+named by the SHA-256 of its origin and path (``digest``; round 2: a 32-bit name could be made to
+collide): two widgets of one phone, sharing its Keychain and its Library (the stub's ``steps``),
+never send one address's key to the other nor draw the other's document, an address picked to
+collide with another's old name included; the script's SHA-256 against hashlib on known answers.
 
 ``widgets/demo-feed.json`` is the document of demo state 14 in ``neon``; the test never writes
 into the tree: ``python tests/test_scriptable_widget.py --write-demo`` writes the file again.
@@ -34,6 +35,7 @@ Without ``node`` the module skips, unless ``CI`` is set: there it fails.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -69,6 +71,9 @@ NEW_KEY = "a9e0" * 16
 # A second feed on the same phone (Codex C1): another address, another key.
 URL_B = "https://other.example/dashboard-feed"
 KEY_B = "b7d2" * 16
+# Codex round 2: an address whose 32-bit FNV-1a was URL's (d189bd84), found by a search over path
+# suffixes. A name anyone can make collide sent URL's key there; SHA-256 does not collide.
+URL_COLLIDING = "https://other.example/dashboard-feed/hIF4BP"
 # The names of an address's Keychain entry and cache file, before its digest.
 KEY_PREFIX = "hermes-dashboard-feed-key"
 CACHE_PREFIX = "hermes-dashboard-feed"
@@ -96,22 +101,36 @@ CRON_WORDS = {
     "ticks_failing": "ticks failing",
 }
 OFFLINE = {"offline": True}
-# FNV-1a, 32 bits: the digest of an address's name (``digest``).
-FNV_OFFSET, FNV_PRIME = 0x811C9DC5, 0x01000193
+
+
+def utf8_as_the_script(text: str) -> bytes:
+    """The UTF-8 bytes the script hashes for ``text``, a string of UTF-16 code units in
+    JavaScript: through UTF-16 with ``surrogatepass`` (a pair of surrogates becomes its code
+    point) and back with ``replace``, so a lone surrogate becomes U+FFFD as in the script.
+    ``encode("utf-8", "surrogatepass")`` alone would write a lone surrogate as three bytes of
+    its own (``ED A0 80``) and disagree with the script."""
+    units = text.encode("utf-16-le", "surrogatepass")
+    return units.decode("utf-16-le", "replace").encode("utf-8")
+
+
+def sha256_hex(text: str) -> str:
+    """SHA-256 of ``text`` as the script takes it, by hashlib: 64 hex digits."""
+    return hashlib.sha256(utf8_as_the_script(text)).hexdigest()
+
+
+def address_of(url: str) -> str:
+    """What names an address in the script: its origin (scheme and host lower-cased) and path,
+    without the query or the fragment."""
+    bare = re.split(r"[?#]", url, maxsplit=1)[0]
+    at = bare.find("/", bare.find("//") + 2)
+    return bare.lower() if at < 0 else bare[:at].lower() + bare[at:]
 
 
 def digest(url: str) -> str:
-    """The name the script gives an address (Codex C1), written apart from the script's so a
-    change of it shows here: FNV-1a (32 bits) over the UTF-16 code units of the address's origin
-    (scheme and host lower-cased) and path, without the query or the fragment, as 8 hex digits."""
-    bare = re.split(r"[?#]", url, maxsplit=1)[0]
-    at = bare.find("/", bare.find("//") + 2)
-    address = bare.lower() if at < 0 else bare[:at].lower() + bare[at:]
-    raw = address.encode("utf-16-le")
-    value = FNV_OFFSET
-    for i in range(0, len(raw), 2):
-        value = ((value ^ int.from_bytes(raw[i : i + 2], "little")) * FNV_PRIME) & 0xFFFFFFFF
-    return f"{value:08x}"
+    """The name the script gives an address (Codex C1 and round 2), written apart from the
+    script's so a change of it shows here: SHA-256 of the UTF-8 bytes of ``address_of(url)``, as
+    64 hex digits."""
+    return sha256_hex(address_of(url))
 
 
 def key_name(url: str) -> str:
@@ -338,7 +357,7 @@ def reports(
     (folder / "not-json.txt").write_text("<html>502 Bad Gateway</html>", encoding="utf-8")
     (folder / LONG_FILE).write_text(json.dumps(long_document()), encoding="utf-8")
     runs = [run for run, _ in NO_DATA_RUNS] + APP_RUNS + _cached_runs() + _old_runs()
-    runs += [_two_widgets_run(), _query_and_case_run(), _long_fresh_run()]
+    runs += [_two_widgets_run(), _query_and_case_run(), _long_fresh_run(), _colliding_run()]
     for family in FAMILIES:
         for name, doc in docs.items():
             runs.append(phone(f"fresh/{family}/{name}", family, ok(name), now=clock(doc)))
@@ -420,6 +439,30 @@ def _two_widgets_run() -> dict[str, Any]:
         *answers,
         steps=[step for step, _ in TWO_WIDGETS],
         alert_answers=[{"action": 0, "fields": [KEY_B]}] * 2,
+        minutes_between=1,
+        now=clock(demo_document()),
+    )
+
+
+# Codex round 2 on one phone: A's feed answers; the colliding address's widget has no key of its
+# own; in the app it is given its own key and its feed answers with its own document; A offline.
+WIDGET_COLLIDING = {"family": "medium", "widget_parameter": URL_COLLIDING}
+APP_COLLIDING = {"family": None, "feed_url": URL_COLLIDING}
+COLLIDING: list[tuple[dict[str, Any], list[dict[str, Any]]]] = [
+    (WIDGET_A, [ok(DEMO_FILE)]),
+    (WIDGET_COLLIDING, []),
+    (APP_COLLIDING, [ok(B_FILE)]),
+    (WIDGET_A, [OFFLINE]),
+]
+
+
+def _colliding_run() -> dict[str, Any]:
+    return phone(
+        "address/colliding",
+        "medium",
+        *[answer for _, planned in COLLIDING for answer in planned],
+        steps=[step for step, _ in COLLIDING],
+        alert_answers=[{"action": 0, "fields": [KEY_B]}],
         minutes_between=1,
         now=clock(demo_document()),
     )
@@ -968,6 +1011,87 @@ def test_each_address_has_its_own_key_and_cache(
         cache_name(URL): {"address": digest(URL), "doc": a_doc},
         cache_name(URL_B): {"address": digest(URL_B), "doc": b_doc},
     }
+
+
+def test_an_address_made_to_collide_gets_neither_the_key_nor_the_cache(
+    reports: dict[str, Any], docs: dict[str, dict[str, Any]]
+) -> None:
+    """Codex round 2: ``URL_COLLIDING`` shared URL's 32-bit FNV-1a name, so its widget sent
+    URL's key and drew URL's cache. On one phone (one Keychain, one Library), after A's feed
+    answers: the colliding widget, with no key of its own, sends nothing and says ``no key``;
+    given its own key in the app it fetches its own document; A's Keychain entry and cache file
+    stay A's, and A offline draws A's document."""
+    report = reports["address/colliding"]
+    a_doc, b_doc = docs[DEMO_FILE], docs[B_FILE]
+    runs = report["invocations"]
+    assert report["errors"] == []
+    assert digest(URL_COLLIDING) != digest(URL)
+    assert sent(runs[0]) == [(URL, bearer(KEY))] and names_in(runs[0]["texts"], a_doc)
+    assert runs[1]["requests"] == [] and runs[1]["texts"] == ["⚠ No data", "no key"]
+    assert sent(runs[2]) == [(URL_COLLIDING, bearer(KEY_B))]
+    assert names_in(runs[2]["texts"], b_doc) and not names_in(runs[2]["texts"], a_doc)
+    assert sent(runs[3]) == [(URL, bearer(KEY))]
+    assert names_in(runs[3]["texts"], a_doc) and STALE in runs[3]["texts"]
+    assert report["keychain_sets"] == [[key_name(URL_COLLIDING), KEY_B]]
+    assert report["keychain"] == {key_name(URL): KEY, key_name(URL_COLLIDING): KEY_B}
+    caches = {path.rsplit("/", 1)[1]: json.loads(text) for path, text in report["files"].items()}
+    assert caches == {
+        cache_name(URL): {"address": digest(URL), "doc": a_doc},
+        cache_name(URL_COLLIDING): {"address": digest(URL_COLLIDING), "doc": b_doc},
+    }
+
+
+# The digest's known answers (FIPS 180-4 examples and NIST's test vectors for SHA-256).
+NIST_448 = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
+KNOWN_SHA256 = {
+    "": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "abc": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+    NIST_448: "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
+}
+# Every padding edge (55, 56, 63, 64 bytes), several blocks (1000 characters), two- to four-byte
+# UTF-8 (a Cyrillic path, an emoji path) and lone surrogates (U+FFFD, as the script writes them).
+DIGEST_TEXTS = [
+    *KNOWN_SHA256,
+    "a" * 55,
+    "a" * 56,
+    "a" * 63,
+    "a" * 64,
+    ("abcdefghij" * 100),
+    "https://feed.example/лента/дашборд",
+    "https://feed.example/📈/feed",
+    "\ud800",
+    "a\udc00b\ud800c",
+    "\udc00\ud800",
+]
+MAIN_CALL = "await main();"
+
+
+def digest_script() -> str:
+    """The real script, its last line (the call of ``main``) in place of a widget that draws
+    ``digestOf`` of each of ``DIGEST_TEXTS``: the script's own function, run on the stub."""
+    source = SCRIPT.read_text(encoding="utf-8").rstrip()
+    assert source.endswith(MAIN_CALL), "the script no longer ends with its call of main"
+    texts = json.dumps(DIGEST_TEXTS)  # ASCII escapes: \uXXXX, lone surrogates included
+    harness = (
+        "const widget = new ListWidget();\n"
+        f"for (const text of {texts}) widget.addText(digestOf(text));\n"
+        "Script.setWidget(widget);\n"
+    )
+    return source[: -len(MAIN_CALL)] + harness
+
+
+def test_the_script_s_digest_is_sha_256_of_utf_8(tmp_path: Path) -> None:
+    """Codex round 2: the script's ``digestOf`` is SHA-256 of the text's UTF-8 bytes, a lone
+    surrogate as U+FFFD, against hashlib on known answers, every padding edge, several blocks and
+    non-ASCII text."""
+    for text, want in KNOWN_SHA256.items():
+        assert sha256_hex(text) == want
+    assert utf8_as_the_script("\ud800") == "\ufffd".encode()
+    script = tmp_path / "digest.js"
+    script.write_text(digest_script(), encoding="utf-8")
+    report = run_stub(script, tmp_path, [phone("digest", "medium")])["digest"]
+    assert report["errors"] == []
+    assert last(report)["texts"] == [sha256_hex(text) for text in DIGEST_TEXTS]
 
 
 def test_the_query_and_the_host_s_case_name_the_same_address(reports: dict[str, Any]) -> None:

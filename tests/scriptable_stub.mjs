@@ -11,8 +11,9 @@
 // that clock when it was written. Instead of `times`, `steps` lists the invocations, each with its
 // own `family`, `widget_parameter` and `feed_url` over the run's: several widgets of one phone,
 // and the app, sharing its Keychain and its files. Out, on stdout: one JSON array, per run its
-// errors, the requests, the Keychain writes, the files, and per invocation the widget as a tree,
-// its texts and dates, the alerts, what was presented, its own requests and Keychain writes.
+// errors, the requests, the Keychain writes, the Keychain and the files as the run leaves them, and
+// per invocation the widget as a tree, its texts and dates, the alerts, what was presented, its own
+// requests and Keychain writes.
 //
 // An HTTP answer is a status with a body file, `{ offline: true }`, or a redirect
 // (`{ status: 302, redirect: "<url>" }`). A redirect goes as the docs of `Request.onRedirect`
@@ -614,7 +615,7 @@ async function runPhone(spec, dir, source, scriptPath) {
   if (phone.alertAnswers.length) phone.errors.push(`${phone.alertAnswers.length} planned alert answer(s) never used`);
   return {
     name: spec.name, errors: phone.errors, requests: phone.requests,
-    keychain_sets: phone.keychainSets,
+    keychain_sets: phone.keychainSets, keychain: phone.keychain,
     files: Object.fromEntries([...phone.files].map(([p, f]) => [p, f.content])),
     invocations,
   };
