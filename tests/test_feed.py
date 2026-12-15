@@ -2,7 +2,7 @@
 
 Pinned: the keys and their order; the status, the mark and the headline of the main screen's top
 line; the attention lines in the dashboard's own words, three at most; one entry per limits line
-with the numbers the screen shows and words, never a zero, for a provider without them; every
+with the numbers the screen shows and words, never a zero, for a provider or a window without them; every
 string of the document on the main screen and none of the message's banners or Details; the
 five themes' colours with a ``#``, none for ``telegram``; a document of every demo state and
 every theme under four kilobytes; ``waiting`` and ``unavailable`` unknown, without a time.
@@ -131,6 +131,7 @@ def test_limits_numbers_and_no_zero_for_no_data():
         "used_percent": 37,
         "resets_at": "2026-09-10T00:00:00+00:00",
         "level": 0,
+        "note": None,
     }
     assert gemini["windows"] == [] and gemini["state"]  # words, never 0
 
@@ -185,6 +186,36 @@ def test_the_level_of_a_window():
     }
 
 
+def test_a_window_with_words_and_no_number_keeps_its_words():
+    quota = QuotaMetric("Claude", "official", windows=(QuotaWindow("5h", None, note="unlimited"),))
+    snapshot = with_quotas(1, quota)
+    (entry,) = build_snapshot(snapshot)["limits"]
+    assert entry["state"] is None
+    assert entry["windows"] == [
+        {
+            "label": "5h",
+            "scope": None,
+            "used_percent": None,
+            "resets_at": None,
+            "level": 0,
+            "note": "unlimited",
+        }
+    ]
+    assert "Claude · unlimited" in main_screen_text(replace(state(1), snapshot=snapshot))
+
+
+def test_a_window_note_is_only_what_the_screen_says():
+    windows = (
+        QuotaWindow("a", 40.0, note="unlimited"),  # the screen shows the number, not the words
+        QuotaWindow("b", None),  # no number and no words: the screen says ``?``
+        QuotaWindow("c", None, note="unlimited", scope="Fable"),
+        QuotaWindow("d", None, note="a" * 40 + " /home/ilya/key"),  # a note nobody cleaned
+    )
+    doc = build_snapshot(with_quotas(1, QuotaMetric("Claude", "official", windows=windows)))
+    notes = {w["label"]: w["note"] for w in doc["limits"][0]["windows"]}
+    assert notes == {"a": None, "b": None, "c": "unlimited", "d": "a" * 23 + "…"}
+
+
 def test_the_window_reset_is_normalised_or_null():
     windows = (
         QuotaWindow("a", 1.0, reset_at="2026-09-10T03:00:00Z"),
@@ -231,8 +262,15 @@ def test_every_feed_string_is_on_the_main_screen():  # Review Focus 4
     for st in states.all_states():
         doc = build(st)
         screen = main_screen_text(st)
+        assert doc["headline"] in screen
         for line in doc["attention"]:
             assert line in screen
+        for limit in doc["limits"]:
+            assert limit["provider"] in screen
+            if limit["state"] is not None:  # the screen's mark stands before the name
+                assert limit["state"].removeprefix(f"{render.WARN_MARK} ") in screen
+            for window in limit["windows"]:
+                assert window["note"] is None or window["note"] in screen
         assert doc["text"].rstrip("…") in screen or len(doc["text"]) == feed.TEXT_LIMIT
         assert "Details" not in doc["text"]
 

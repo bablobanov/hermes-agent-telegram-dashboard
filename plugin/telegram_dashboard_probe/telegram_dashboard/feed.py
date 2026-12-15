@@ -50,6 +50,8 @@ _ITEM_PREFIX = "- "
 # What the main screen cuts a provider's name and a version to.
 _PROVIDER_LIMIT = 40
 _VERSION_LIMIT = 24
+# What the collector cuts a provider's words for a window to (``collect._window_of``).
+_NOTE_LIMIT = 24
 _NO_DATA_YET = "No data yet"
 _UNAVAILABLE = "Dashboard data unavailable"
 
@@ -171,7 +173,18 @@ def _window(window: QuotaWindow) -> dict[str, Any]:
         "used_percent": _percent(window.used_percent),
         "resets_at": _iso(window.reset_at),
         "level": _level(window),
+        "note": _note(window),
     }
+
+
+def _note(window: QuotaWindow) -> str | None:
+    """The provider's words for a window it gave no number for (``unlimited``), where the screen
+    says them in place of the share; with a number the screen shows the number and no words.
+    The collector has cut and cleaned them; the same cut here keeps a note nobody cleaned off
+    the feed."""
+    if window.used_percent is not None or not window.note:
+        return None
+    return sanitize_public_text(window.note, limit=_NOTE_LIMIT) or None
 
 
 def _percent(value: float | None) -> int | None:
