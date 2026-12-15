@@ -1,29 +1,34 @@
 """The plugin serves the feed (1.1.3): a port and a key set, the server starts with the loop.
 
-``feed: {port, theme}`` in the plugin's config entry and ``HERMES_DASHBOARD_FEED_KEY`` in the
-environment turn the feed on. The server starts where a registration starts its tick loop (the
-first wire, a takeover after a reload), never in ``register()``, which every Hermes process that
-loads plugins runs while only the gateway runs the loop; a reconnect keeps it, ``retire()``
-closes it. Every tick publishes the screen's document, or ``unavailable`` with the notice's own
-reason; a failure in the feed's code never touches the screen. On fakes and loopback sockets.
+``feed: {port, theme, key_env}`` in the plugin's config entry and the key in the variable
+``key_env`` names (``HERMES_DASHBOARD_FEED_KEY`` unless set) turn the feed on. The server starts
+where a registration starts its tick loop (the first wire, a takeover after a reload), never in
+``register()``, which every Hermes process that loads plugins runs while only the gateway runs
+the loop; a reconnect keeps it, ``retire()`` closes it. Every tick publishes the screen's
+document, or ``unavailable`` with the notice's own reason; a failure in the feed's code publishes
+``unavailable`` with its class and never touches the screen. On fakes and loopback sockets; the
+README's ``feed`` block against the engine's own scrub of ``key_env`` variables where the engine
+is importable.
 """
 
 from __future__ import annotations
 
 import asyncio
 import http.client
+import importlib
 import json
 import logging
 import os
 import socket
 import sys
+import textwrap
 import threading
 from collections.abc import Awaitable, Callable, Iterator
 from pathlib import Path
 from typing import Any
 
 import pytest
-from probe_fakes import CHAT, FakeAdapter, FakeContext, load_plugin, until
+from probe_fakes import CHAT, PLUGIN_DIR, FakeAdapter, FakeContext, load_plugin, until
 
 from telegram_dashboard import feed, feed_server
 from telegram_dashboard.states import all_states
@@ -32,6 +37,9 @@ KEY = "k" * 64
 LOGGER = "hermes.plugins.telegram_dashboard_probe"
 LIVE_MODULE = "_telegram_dashboard_probe_live"
 KEY_MISSING = "feed: set HERMES_DASHBOARD_FEED_KEY (32+ characters) to serve the feed"
+# A variable of the owner's choosing, named by the setting's ``key_env`` (ruling R12).
+OWN_KEY_ENV = "PHONE_FEED_KEY"
+KEY_ENV_NOT_A_NAME = "probe: feed key_env is not a variable name; the feed is off"
 SHORT_KEY = "short-feed-key-xyz"
 # A warning: neither the default nor the unknown of a document with no screen behind it.
 STATE = all_states()[2]
@@ -63,6 +71,7 @@ def _settings(
     """A temp home, no limits, the key in the environment unless ``key`` is ``None``."""
     for name in [name for name in os.environ if name.startswith("HERMES_DASHBOARD_")]:
         monkeypatch.delenv(name)
+    monkeypatch.delenv(OWN_KEY_ENV, raising=False)
     if key is not None:
         monkeypatch.setenv(feed_server.KEY_ENV, key)
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
@@ -106,11 +115,11 @@ def free_port() -> int:
     return port
 
 
-def _get(port: int) -> tuple[int, bytes]:
-    """The feed asked with the key: the status and the body."""
+def _get(port: int, key: str = KEY) -> tuple[int, bytes]:
+    """The feed asked with ``key``: the status and the body."""
     connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
     try:
-        connection.request("GET", feed_server.FEED_PATH, headers={"Authorization": f"Bearer {KEY}"})
+        connection.request("GET", feed_server.FEED_PATH, headers={"Authorization": f"Bearer {key}"})
         with connection.getresponse() as response:
             return response.status, response.read()
     finally:
@@ -194,6 +203,83 @@ def test_feed_without_a_key_warns_and_starts_nothing(
     assert runtime.feed is None and not _feed_threads()
     assert feed_server.HOLDER_MODULE not in sys.modules
     assert SHORT_KEY not in caplog.text
+
+
+def test_the_key_comes_from_the_variable_key_env_names(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    runtimes: list[Any],
+) -> None:
+    """Ruling R12: ``key_env`` names the variable the key is read from when the loop starts; the
+    default variable, holding another key here, is not read then."""
+    port = free_port()
+    other = "d" * 64
+    settings = _settings(
+        monkeypatch, tmp_path, key=other, feed={"port": port, "key_env": OWN_KEY_ENV}
+    )
+    monkeypatch.setenv(OWN_KEY_ENV, KEY)
+    with caplog.at_level("DEBUG", logger=LOGGER):
+        runtime = _register(load_plugin(), FakeContext(settings), runtimes)
+        adapter = FakeAdapter()
+
+        async def scenario() -> None:
+            await until(lambda: adapter.html_edits)
+            assert (await asyncio.to_thread(_get, port))[0] == 200
+            assert (await asyncio.to_thread(_get, port, other))[0] == 404
+
+        _wired(runtime, adapter, scenario)
+
+    assert runtime.settings.feed_key_env == OWN_KEY_ENV
+    assert KEY not in caplog.text and other not in caplog.text
+
+
+def test_a_missing_key_names_the_variable_key_env_names(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    runtimes: list[Any],
+) -> None:
+    """``key_env`` set and its variable empty: the WARNING names that variable, the key in the
+    default variable notwithstanding, and no server starts."""
+    port = free_port()
+    settings = _settings(monkeypatch, tmp_path, feed={"port": port, "key_env": OWN_KEY_ENV})
+    with caplog.at_level("DEBUG", logger=LOGGER):
+        runtime = _register(load_plugin(), FakeContext(settings), runtimes)
+        adapter = FakeAdapter()
+
+        async def scenario() -> None:
+            await until(lambda: len(adapter.html_edits) >= 2)
+
+        _wired(runtime, adapter, scenario)
+
+    said = [record.getMessage() for record in _feed_lines(caplog)]
+    assert said == [f"feed: set {OWN_KEY_ENV} (32+ characters) to serve the feed"]
+    assert runtime.feed is None and not _feed_threads()
+
+
+@pytest.mark.parametrize(
+    ("raw", "key_env"),
+    [
+        ({"port": 8791}, "HERMES_DASHBOARD_FEED_KEY"),
+        ({"port": 8791, "key_env": "HERMES_DASHBOARD_FEED_KEY"}, "HERMES_DASHBOARD_FEED_KEY"),
+        ({"port": 8791, "key_env": OWN_KEY_ENV}, OWN_KEY_ENV),
+    ],
+    ids=["unset", "the-default-written", "own"],
+)
+def test_key_env_unset_is_the_default_variable(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    raw: dict[str, Any],
+    key_env: str,
+) -> None:
+    plugin = load_plugin()
+    with caplog.at_level("WARNING", logger=LOGGER):
+        settings = plugin.read_settings(FakeContext(_settings(monkeypatch, tmp_path, feed=raw)))
+    assert settings is not None
+    assert (settings.feed_port, settings.feed_key_env) == (8791, key_env)
+    assert not [record for record in caplog.records if record.name == LOGGER]
 
 
 def test_feed_with_port_and_key_serves_after_a_tick(
@@ -305,9 +391,9 @@ def test_a_feed_failure_never_touches_the_screen(
     caplog: pytest.LogCaptureFixture,
     runtimes: list[Any],
 ) -> None:
-    """``feed.build`` raises on every tick: the screen is built and edited as before, the feed
-    keeps ``waiting``, the journal has one traceback for the class and one line per tick
-    after it."""
+    """``feed.build`` raises on every tick: the screen is built and edited as before; the feed
+    says ``unavailable`` with the class (F2: never the last document as if current); the
+    journal has one traceback for the class and one line per tick after it."""
 
     def broken(*args: Any, **kwargs: Any) -> Any:
         raise RuntimeError("the feed broke")
@@ -321,7 +407,12 @@ def test_a_feed_failure_never_touches_the_screen(
 
         async def scenario() -> None:
             await until(lambda: len(adapter.html_edits) >= 3)
-            assert await asyncio.to_thread(_get, port) == (200, _waiting())
+            status, body = await asyncio.to_thread(_get, port)
+            assert status == 200
+            document = json.loads(body)
+            assert (document["status"], document["collected_at"]) == ("unknown", None)
+            assert document["attention"] == ["feed not built: RuntimeError"]
+            assert b"the feed broke" not in body
 
         _wired(runtime, adapter, scenario)
 
@@ -329,12 +420,48 @@ def test_a_feed_failure_never_touches_the_screen(
     assert not [text for text in adapter.texts if text.startswith("⚠️ HERMES DASHBOARD")]
     assert runtime.record["last_status"] == "edited"
     assert runtime.record["last_render_error"] is None
-    failures = [record for record in _feed_lines(caplog) if "published" in record.getMessage()]
+    failures = [record for record in _feed_lines(caplog) if "built" in record.getMessage()]
     tracebacks = [record for record in failures if record.exc_info]
     assert len(tracebacks) == 1
     short = [record.getMessage() for record in failures if not record.exc_info]
-    assert short and set(short) == {"feed: still not published (RuntimeError)"}
+    assert short and set(short) == {"feed: still not built (RuntimeError)"}
     assert KEY not in caplog.text
+
+
+def test_a_feed_that_cannot_say_unavailable_keeps_the_last_body(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    runtimes: list[Any],
+) -> None:
+    """``feed.build`` and ``feed.unavailable`` both raise: the body published last stays (here
+    ``waiting``), with one WARNING line per tick naming the class, and the screen goes on."""
+
+    def broken(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("the feed broke")
+
+    monkeypatch.setattr(feed, "build", broken)
+    monkeypatch.setattr(feed, "unavailable", broken)
+    port = free_port()
+    settings = _settings(monkeypatch, tmp_path, feed={"port": port})
+    with caplog.at_level("DEBUG", logger=LOGGER):
+        runtime = _register(load_plugin(), FakeContext(settings), runtimes)
+        adapter = FakeAdapter()
+
+        async def scenario() -> None:
+            await until(lambda: len(adapter.html_edits) >= 3)
+            assert await asyncio.to_thread(_get, port) == (200, _waiting())
+
+        _wired(runtime, adapter, scenario)
+
+    assert runtime.record["last_status"] == "edited"
+    kept = [
+        record for record in _feed_lines(caplog) if "last document stays" in record.getMessage()
+    ]
+    assert kept and {record.getMessage() for record in kept} == {
+        "feed: unavailable not published (RuntimeError); the last document stays"
+    }
+    assert all(record.levelno == logging.WARNING and not record.exc_info for record in kept)
 
 
 @pytest.mark.parametrize(
@@ -344,8 +471,28 @@ def test_a_feed_failure_never_touches_the_screen(
         ({"theme": "midnight"}, None, "telegram", "probe: feed port must be"),
         ([8791], None, "telegram", "probe: feed must be a mapping"),
         ({"port": 8791, "theme": 1}, 8791, "telegram", "feed: theme is not one of"),
+        ({"port": 8791, "key_env": ""}, None, "telegram", KEY_ENV_NOT_A_NAME),
+        ({"port": 8791, "key_env": None}, None, "telegram", KEY_ENV_NOT_A_NAME),
+        ({"port": 8791, "key_env": 5}, None, "telegram", KEY_ENV_NOT_A_NAME),
+        ({"port": 8791, "key_env": "MY KEY"}, None, "telegram", KEY_ENV_NOT_A_NAME),
+        (
+            {"port": 8791, "key_env": "TELEGRAM_BOT_TOKEN"},
+            None,
+            "telegram",
+            "probe: feed key_env names a bot token variable; the feed is off",
+        ),
     ],
-    ids=["port-text", "port-missing", "not-a-mapping", "theme-not-a-name"],
+    ids=[
+        "port-text",
+        "port-missing",
+        "not-a-mapping",
+        "theme-not-a-name",
+        "key-env-empty",
+        "key-env-null",
+        "key-env-number",
+        "key-env-not-a-name",
+        "key-env-bot-token",
+    ],
 )
 def test_bad_feed_settings_fall_back(
     monkeypatch: pytest.MonkeyPatch,
@@ -481,3 +628,67 @@ def test_a_busy_port_warns_once_and_the_screen_goes_on(
     assert len(said) == 1 and said[0].startswith(f"feed: port {port} not bound: ")
     assert runtime.feed is None and not _feed_threads()
     assert runtime.record["last_status"] == "edited"
+
+
+# ----------------------------------------------------------------- the key out of the agent's terminal
+
+README = PLUGIN_DIR / "README.md"
+# Where the engine's local terminal keeps its walk of the ``*key_env`` fields of ``config.yaml``
+# (``_config_declared_key_envs``): the module moved between releases, so each place is tried and
+# the walk is found by its name, a capability, never by a version.
+KEY_ENV_WALK_MODULES = (
+    "tools.environments.local_env_policy",
+    "terminal_backends.local_env_policy",
+)
+NO_KEY_ENV_WALK = (
+    "this engine has no _config_declared_key_envs: its terminal passes a key_env variable on"
+)
+
+
+def _readme_feed_block() -> str:
+    """The ``feed`` block of "Turning the feed on", as the README gives it."""
+    section = README.read_text(encoding="utf-8").split("### Turning the feed on", 1)[1]
+    return textwrap.dedent(section.split("```yaml\n", 1)[1].split("```", 1)[0])
+
+
+def _engine_key_env_walk() -> Callable[[Any], set[str]] | None:
+    for name in KEY_ENV_WALK_MODULES:
+        try:
+            module = importlib.import_module(name)
+        except ImportError:
+            continue
+        walk = getattr(module, "_config_declared_key_envs", None)
+        if callable(walk):
+            found: Callable[[Any], set[str]] = walk
+            return found
+    return None
+
+
+def test_the_engine_keeps_the_readme_s_feed_key_out_of_the_agent_s_terminal(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Ruling R12 against the real engine: the README's ``feed`` block in ``config.yaml``, read
+    by the engine's own raw reader (the one its terminal's scrub reads), names the key's variable
+    to the walk the local terminal strips its children's environment by, and the plugin reads
+    the same block as a feed whose key comes from that variable. Skipped by capability where the
+    engine has no such walk (before 0.23.2): there the key is visible to the agent's terminal,
+    as the README's "Secrets" says."""
+    config = pytest.importorskip("hermes_cli.config", reason="Hermes engine not importable here")
+    walk = _engine_key_env_walk()
+    if walk is None:
+        pytest.skip(NO_KEY_ENV_WALK)
+    block = textwrap.indent(_readme_feed_block(), " " * 8)
+    (tmp_path / "config.yaml").write_text(
+        f"plugins:\n  entries:\n    telegram_dashboard_probe:\n      settings:\n"
+        f"        chat_id: '{CHAT}'\n{block}",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+
+    raw = config.read_raw_config_readonly()
+
+    assert feed_server.KEY_ENV in walk(raw)
+    settings = raw["plugins"]["entries"]["telegram_dashboard_probe"]["settings"]
+    parsed = load_plugin().read_settings(FakeContext(dict(settings)))
+    assert parsed is not None and parsed.feed_port == settings["feed"]["port"]
+    assert parsed.feed_key_env == feed_server.KEY_ENV

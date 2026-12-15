@@ -3,21 +3,27 @@
 //
 // Setup: turn the plugin's feed on (a port and a key) and put HTTPS in front of it (a reverse
 // proxy or a tunnel). The address must be https: the key is never sent over plain http (with
-// Tailscale, `tailscale serve` or Funnel gives an https address). Copy this file into Scriptable
-// and run it once in the app: it asks for the feed key and keeps it in the iOS Keychain, never in
-// this file, the cache or the widget. Then add a Scriptable widget, choose this script and put
-// the feed URL in its Parameter (or in FEED_URL).
+// Tailscale, `tailscale serve` or Funnel gives an https address), and no redirect is followed,
+// so the key never goes on to another address. Copy this file into Scriptable and run it once in
+// the app: it asks for the feed key and keeps it in the iOS Keychain, never in this file, the
+// cache or the widget. Then add a Scriptable widget, choose this script and put the feed URL in
+// its Parameter (or in FEED_URL).
 //
-// iOS refreshes the widget about every 5 minutes. When the feed cannot be reached, the widget
-// draws the last good document with "⚠ stale" and how long ago it came; with nothing cached it
-// says "⚠ No data" and why (an HTTP status, "offline", "no key"), never the URL. A wrong key
-// gets a 404: run the script in the app and it asks for the key again.
+// The script asks iOS for a refresh 5 minutes after each run; iOS decides when it comes, for a
+// widget seen often every 15 to 60 minutes. When the feed cannot be reached, the widget draws the
+// last good document with "⚠ stale", why (an HTTP status, "offline") and how long ago it came;
+// with nothing cached it says "⚠ No data" and why ("no key" too), never the URL. Data older than
+// two of the feed's periods is "⚠ stale" too, its mark muted: the feed stops advancing while the
+// gateway's Telegram adapter is away. A wrong key gets a 404. To give the key again, put the
+// URL in FEED_URL as well and run the script in the app: on the 404 it asks for the key.
 
 const FEED_URL = ""; // e.g. "https://example.com/dashboard-feed"; the widget's Parameter wins
 const KEY_NAME = "hermes-dashboard-feed-key"; // the Keychain entry of the key
 const CACHE_FILE = "hermes-dashboard-feed.json"; // the last good document, in the app's Library
 const CONTRACT = 1; // the version of the feed this script reads
 const REFRESH_MINUTES = 5;
+const OLD_PERIODS = 2; // data older than this many of the feed's periods is stale
+const MUTED_MARK = "⚪"; // the feed's mark for "unknown": stale data shows no green
 // What each size has room for: lines of "Needs attention", rows of limits, the bar's width.
 const LAYOUT = {
   small: { attention: 0, rows: 1, bar: 110 },
@@ -43,10 +49,12 @@ async function main() {
     if (fresh) result = await fetchFeed(url, fresh);
   }
   if (result.doc) saveCache(result.doc);
-  const stale = result.doc ? null : readCache(); // { doc, since }: the last good document
-  const doc = result.doc || (stale && stale.doc);
+  const cached = result.doc ? null : readCache(); // { doc, since }: the last good document
+  const doc = result.doc || (cached && cached.doc);
   const family = familyOf();
-  const widget = doc ? drawFeed(doc, family, stale) : drawNoData(result.reason, family);
+  const widget = doc
+    ? drawFeed(doc, family, staleOf(doc, result.reason, cached))
+    : drawNoData(result.reason, family);
   widget.refreshAfterDate = new Date(Date.now() + REFRESH_MINUTES * 60 * 1000);
   if (config.runsInWidget) Script.setWidget(widget);
   else await widget.presentMedium();
@@ -76,6 +84,9 @@ async function fetchFeed(url, key) {
   const request = new Request(url);
   request.headers = { Authorization: `Bearer ${key}` };
   request.timeoutInterval = 20;
+  // Never followed: the header would go with it, to plain http or another host (a login page).
+  // Returning null stops a redirect, and its 3xx becomes the reason.
+  request.onRedirect = () => null;
   let body;
   try {
     body = await request.loadString();
@@ -114,6 +125,25 @@ function readCache() {
   return doc && doc.contract === CONTRACT ? { doc, since: files.modificationDate(path) } : null;
 }
 
+// ---- Freshness
+
+// { old, reason, since } for a stale document, else null: the request failed and the cache is
+// drawn (its reason, when it came), or the data is older than two periods (`old`, mark muted).
+function staleOf(doc, reason, cached) {
+  const old = isOld(doc);
+  if (!cached && !old) return null;
+  return { old, reason: cached ? reason : null, since: cached ? cached.since : null };
+}
+
+// Older than OLD_PERIODS periods: the loop stopped, or the gateway's Telegram adapter is away.
+// A document with no moment ("No data yet") is never old.
+function isOld(doc) {
+  const at = doc.collected_at ? new Date(doc.collected_at).getTime() : NaN;
+  const period = doc.period_seconds;
+  if (Number.isNaN(at) || typeof period !== "number" || !(period > 0)) return false;
+  return Date.now() - at > OLD_PERIODS * period * 1000;
+}
+
 // ---- Drawing
 
 function familyOf() {
@@ -131,16 +161,11 @@ function drawFeed(doc, family, stale) {
   const widget = newWidget(colors);
   const head = widget.addStack();
   head.centerAlignContent();
-  addLine(head, `${doc.mark} ${doc.headline}`, colors.ink, 15, true);
+  const mark = stale && stale.old ? MUTED_MARK : doc.mark;
+  addLine(head, `${mark} ${doc.headline}`, colors.ink, 15, true);
   head.addSpacer(null);
   if (!small) addAge(head, doc.collected_at, colors.mut);
-  if (stale) {
-    const line = widget.addStack();
-    line.spacing = 4;
-    addLine(line, "⚠ stale", colors.warn, 11);
-    addAge(line, stale.since, colors.warn);
-    line.addSpacer(null);
-  }
+  if (stale) addStale(widget, stale, colors);
   for (const line of doc.attention.slice(0, LAYOUT[family].attention)) {
     addLine(widget, line, colors.warn, 11);
   }
@@ -155,6 +180,17 @@ function drawFeed(doc, family, stale) {
   if (small) addAge(widget, doc.collected_at, colors.mut);
   else addFooter(widget, doc, colors);
   return widget;
+}
+
+// "⚠ stale", the failure's class (a 404 is a rotated key, not an outage; never the URL) and
+// when the cached document came; old data alone has the line only, its age is drawn already.
+function addStale(widget, stale, colors) {
+  const line = widget.addStack();
+  line.spacing = 4;
+  addLine(line, "⚠ stale", colors.warn, 11);
+  if (stale.reason) addLine(line, stale.reason, colors.warn, 11);
+  addAge(line, stale.since, colors.warn);
+  line.addSpacer(null);
 }
 
 function drawNoData(reason, family) {

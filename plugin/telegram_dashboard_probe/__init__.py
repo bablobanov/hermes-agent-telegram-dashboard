@@ -80,15 +80,20 @@ Telegram refuses that in the words of a lost message (``LOST_MARKERS``: "message
 the tick sends a new one, as for a lost message.
 
 The feed of the phone widgets (1.1.3), off unless the config entry sets ``feed`` (a port, a
-theme) and the environment ``HERMES_DASHBOARD_FEED_KEY``: a loopback server (``feed_server``)
-answers a keyed request with the main screen as JSON (``feed``). It starts where a registration
+theme, ``key_env``) and the variable ``key_env`` names (``HERMES_DASHBOARD_FEED_KEY`` unless set)
+holds the key: a loopback server (``feed_server``) answers a keyed request with the main screen
+as JSON (``feed``). The setting names the variable because the engine reads the raw config: from
+Hermes 0.23.2 its terminal keeps a variable a ``key_env`` field points at out of the commands the
+agent runs. It starts where a registration
 starts its loop (``_start``: the first wire, a takeover), never in ``register()``: every Hermes
 process that loads plugins registers them (a CLI chat, ``hermes plugins``), only the gateway runs
 the loop, so only the gateway binds the port and names a missing key. A reconnect keeps the
 server, the unload closes it, and the next registration binds the port again and serves the last
-document at once (the documents outlive a reload). Every tick publishes the screen's document,
-or ``unavailable`` with the notice's reason; a failure in the feed's code never touches the
-screen. Its modules are imported apart from the screen's (``import_feed``).
+document at once (the documents outlive a reload). Every tick that composes publishes the
+screen's document, or ``unavailable`` with the notice's reason; a failure in the feed's code
+publishes ``unavailable`` with its class and never touches the screen. A tick that waits for the
+Telegram adapter composes nothing, so the document stops advancing: a widget tells that by
+``collected_at``. Its modules are imported apart from the screen's (``import_feed``).
 
 The ``telegram_dashboard`` package is looked up beside this file first (the deployment copies
 both directories into the same plugin folder), then in the interpreter. Settings come from the
@@ -253,8 +258,11 @@ REQUIRED_API: dict[str, tuple[str, ...]] = {
 FEED_MODULES = ("feed", "feed_server", "palettes")
 # ``palettes.DEFAULT_THEME``, for a settings read with no feed set.
 DEFAULT_FEED_THEME = "telegram"
-# The plugin's line when ``feed_server.read_key`` gives no key (absent, blank or too short).
-FEED_KEY_MISSING = "feed: set HERMES_DASHBOARD_FEED_KEY (32+ characters) to serve the feed"
+# ``feed_server.KEY_ENV``, the key's variable when the setting names none (``key_env``).
+DEFAULT_FEED_KEY_ENV = "HERMES_DASHBOARD_FEED_KEY"
+# The plugin's line, with the variable's name, when ``feed_server.read_key`` gives no key (absent,
+# blank or too short).
+FEED_KEY_MISSING = "feed: set %s (32+ characters) to serve the feed"
 # The Bot API name of the parse mode, passed as a string: ``telegram.constants.ParseMode.HTML``
 # is that string, and importing it would tie the plugin to the engine's PTB.
 HTML_PARSE_MODE = "HTML"
@@ -364,9 +372,11 @@ class Settings:
     disk_low_percent: float = DEFAULT_DISK_LOW_PERCENT
     disk_low_gb: float = DEFAULT_DISK_LOW_GB
     # The feed of the phone widgets (``feed``, config only, 1.1.3): its loopback port, ``None``
-    # for no feed, and its theme, checked here once (``palettes.valid_theme``), not every tick.
+    # for no feed, and its theme, checked here once (``palettes.valid_theme``), not every tick;
+    # the name of the variable its key is read from (``key_env``), not the key.
     feed_port: int | None = None
     feed_theme: str = DEFAULT_FEED_THEME
+    feed_key_env: str = DEFAULT_FEED_KEY_ENV
 
 
 @dataclass(frozen=True)
@@ -421,7 +431,7 @@ def read_settings(ctx: Any) -> Settings | None:
     report = _setting(ctx, "drift_report", ENV_DRIFT_REPORT)
     limits = _setting(ctx, "limits_enabled", ENV_LIMITS)
     backup_status = _setting(ctx, "backup_status", ENV_BACKUP_STATUS)
-    feed_port, feed_theme = _feed(_raw_setting(ctx, "feed"))
+    feed_port, feed_theme, feed_key_env = _feed(_raw_setting(ctx, "feed"))
     return Settings(
         chat_id=str(chat),
         thread_id=str(thread) if thread else None,
@@ -460,6 +470,7 @@ def read_settings(ctx: Any) -> Settings | None:
         ),
         feed_port=feed_port,
         feed_theme=feed_theme,
+        feed_key_env=feed_key_env,
     )
 
 
@@ -496,12 +507,15 @@ def _providers(raw: object) -> tuple[str, ...] | None:
     return providers
 
 
-def _feed(raw: object) -> tuple[int | None, str]:
-    """``feed`` (config only, 1.1.3): a mapping with ``port`` and an optional ``theme``, read by
-    the package's own rules (``feed_server.valid_port``, ``palettes.valid_theme``, which names an
-    unknown theme here, once). Not set: no feed, nothing said. Not a mapping or a bad port: no
-    feed, one WARNING; no copy of the package with the feed: no feed (``import_feed`` says so)."""
-    off = (None, DEFAULT_FEED_THEME)
+def _feed(raw: object) -> tuple[int | None, str, str]:
+    """``feed`` (config only, 1.1.3): a mapping with ``port``, an optional ``theme`` and an
+    optional ``key_env`` (the key's variable, ``HERMES_DASHBOARD_FEED_KEY`` unless set), read by
+    the package's own rules (``feed_server.valid_port``, ``feed_server.key_env_problem``, the rule
+    of a ``limits_sources`` entry's ``key_env``, and ``palettes.valid_theme``, which names an
+    unknown theme here, once). Not set: no feed, nothing said. Not a mapping, a bad port or a bad
+    ``key_env``: no feed, one WARNING; no copy of the package with the feed: no feed
+    (``import_feed`` says so)."""
+    off = (None, DEFAULT_FEED_THEME, DEFAULT_FEED_KEY_ENV)
     if raw in (None, ""):
         return off
     if not isinstance(raw, Mapping):
@@ -514,8 +528,13 @@ def _feed(raw: object) -> tuple[int | None, str]:
     if port is None:
         logger.warning("probe: feed port must be a whole number, 1024 to 65535; the feed is off")
         return off
+    key_env = raw.get("key_env", api.feed_server.KEY_ENV)
+    problem: str | None = api.feed_server.key_env_problem(key_env)
+    if problem is not None:
+        logger.warning("probe: feed %s; the feed is off", problem)
+        return off
     theme: str = api.palettes.valid_theme(raw.get("theme"))
-    return port, theme
+    return port, theme, str(key_env)
 
 
 def _parsed(setting: str, parser: str, raw: object, fallback: Any) -> Any:
@@ -1674,15 +1693,17 @@ class ProbeRuntime:
             logger.warning("feed: not started: %s", type(exc).__name__)
 
     def _start_feed(self, port: int) -> None:
-        """The key read at this moment (``read_key``, which warns of a short one): none is one
-        WARNING (``FEED_KEY_MISSING``). A busy port is ``start``'s own WARNING. A server that
-        started while this registration was unloaded on another thread closes again."""
+        """The key read at this moment from the variable the setting names (``read_key``, which
+        warns of a short one): none is one WARNING naming the variable (``FEED_KEY_MISSING``). A
+        busy port is ``start``'s own WARNING. A server that started while this registration was
+        unloaded on another thread closes again."""
         api = import_feed()
         if api is None:
             return
-        key = api.feed_server.read_key(os.environ)
+        name = self.settings.feed_key_env
+        key = api.feed_server.read_key(os.environ, name)
         if key is None:
-            logger.warning(FEED_KEY_MISSING)
+            logger.warning(FEED_KEY_MISSING, name)
             return
         period, theme = self._render_period(), self.settings.feed_theme
         waiting = api.feed.encode(api.feed.waiting(period_seconds=period, theme=theme))
@@ -1717,8 +1738,8 @@ class ProbeRuntime:
 
     def _serve_feed(self, document: Callable[[Any], Any]) -> None:
         """``document`` of the feed module, encoded and published, when a server runs. A failure
-        in the feed's code is the feed's alone, logged like the screen's: one traceback per
-        failure class, then one line per tick; the screen and the edit go on."""
+        in the feed's code is the feed's alone (``_feed_failed``); the screen and the edit go
+        on."""
         server, api = self.feed, self._feed_api
         if server is None or api is None:
             return
@@ -1727,14 +1748,33 @@ class ProbeRuntime:
         except (asyncio.CancelledError, KeyboardInterrupt):
             raise
         except BaseException as exc:
-            reason = type(exc).__name__
-            if self._feed_error == reason:
-                logger.warning("feed: still not published (%s)", reason)
-            else:
-                logger.exception("feed: not published; the screen goes on")
-            self._feed_error = reason
+            self._feed_failed(server, api, type(exc).__name__)
             return
         self._feed_error = None
+
+    def _feed_failed(self, server: Any, api: _FeedApi, reason: str) -> None:
+        """A document not built, logged like the screen's: one traceback per failure class (called
+        inside the handler, so ``exception`` has it), then one line per tick. In its place the feed
+        says ``unavailable`` with the class, so the last document is never served as the current
+        one; when that fails too, the last body stays, with one line naming the class."""
+        if self._feed_error == reason:
+            logger.warning("feed: still not built (%s)", reason)
+        else:
+            logger.exception("feed: not built; the feed says unavailable, the screen goes on")
+        self._feed_error = reason
+        period, theme = self._render_period(), self.settings.feed_theme
+        try:
+            notice = api.feed.unavailable(
+                f"feed not built: {reason}", period_seconds=period, theme=theme
+            )
+            server.publish(api.feed.encode(notice))
+        except (asyncio.CancelledError, KeyboardInterrupt):
+            raise
+        except BaseException as exc:
+            logger.warning(
+                "feed: unavailable not published (%s); the last document stays",
+                type(exc).__name__,
+            )
 
     # ------------------------------------------------------------------ durable record
 

@@ -21,7 +21,8 @@ given, or ``waiting`` before that. The bodies live in a plain module in ``sys.mo
 last body at once. The body is published from the gateway's event loop and read from the
 handler threads: swapping an immutable ``bytes`` in a dict needs no lock.
 
-Standard library only; ``feed.py`` is not imported here.
+Standard library only; of the package, only the rule of a ``key_env`` (``external``) is
+imported here, and ``feed.py`` is not.
 """
 
 from __future__ import annotations
@@ -38,6 +39,8 @@ from collections.abc import Mapping
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import parse_qsl
+
+from .external import variable_problem
 
 logger = logging.getLogger("hermes.plugins.telegram_dashboard_probe")
 
@@ -61,15 +64,28 @@ def valid_port(value: object) -> int | None:
     return value if type(value) is int and 1024 <= value <= 65535 else None
 
 
-def read_key(environ: Mapping[str, str]) -> str | None:
-    """The key from ``KEY_ENV``, stripped; ``None`` when absent or shorter than
-    ``MIN_KEY_LENGTH``, a short one with one WARNING that names the rule, never the value."""
-    key = environ.get(KEY_ENV, "").strip()
+def key_env_problem(name: object) -> str | None:
+    """Why ``name`` cannot be the setting's ``key_env``, by the rule and in the words of a
+    ``limits_sources`` entry's (``external.variable_problem``): not a variable name, or a bot
+    token's variable. ``None`` when it can name the key's variable."""
+    return variable_problem(name)
+
+
+def read_key(environ: Mapping[str, str], name: str = KEY_ENV) -> str | None:
+    """The key from the variable ``name`` (the setting's ``key_env``, ``KEY_ENV`` unless set),
+    stripped; ``None`` when absent or shorter than ``MIN_KEY_LENGTH``, a short one with one
+    WARNING that names the variable and the rule, never the value.
+
+    The setting names the variable, not only the plugin, because the engine reads the raw config:
+    from Hermes 0.23.2 the local terminal keeps every variable a ``*key_env`` field of
+    ``config.yaml`` points at out of the commands the agent runs, so the key never reaches the
+    agent's terminal (``printenv``) when the setting is written out."""
+    key = environ.get(name, "").strip()
     if not key:
         return None
     if len(key) < MIN_KEY_LENGTH:
         logger.warning(
-            "feed: %s must be %d characters or more; the feed is off", KEY_ENV, MIN_KEY_LENGTH
+            "feed: %s must be %d characters or more; the feed is off", name, MIN_KEY_LENGTH
         )
         return None
     return key

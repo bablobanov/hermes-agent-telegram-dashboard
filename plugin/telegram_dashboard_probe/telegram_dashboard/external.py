@@ -140,9 +140,16 @@ def _url_problem(url: str) -> str | None:
 def _key_env_problem(key_env: object) -> str | None:
     if key_env is None or key_env == "":
         return None
-    if not isinstance(key_env, str) or not _VARIABLE_NAME.fullmatch(key_env):
+    return variable_problem(key_env)
+
+
+def variable_problem(name: object) -> str | None:
+    """Why ``name`` cannot be a ``key_env``: not a variable name, or a bot token's variable,
+    which the plugin never reads. ``None`` when it can. The feed's ``key_env`` (1.1.3) is held
+    to the same rule (``feed_server.key_env_problem``)."""
+    if not isinstance(name, str) or not _VARIABLE_NAME.fullmatch(name):
         return "key_env is not a variable name"
-    if is_bot_token_variable(key_env):
+    if is_bot_token_variable(name):
         return BOT_TOKEN_REFUSAL
     return None
 

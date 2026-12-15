@@ -106,8 +106,10 @@ def free_port() -> int:
 
 def reloaded() -> types.ModuleType:
     """The module executed anew from its file, as a plugin reload does: fresh classes and module
-    state. The imported module is left as it is for the tests after this one."""
-    spec = importlib.util.spec_from_file_location("feed_server_reloaded", feed_server.__file__)
+    state, inside the package as the engine loads it (its relative import resolves). The
+    imported module is left as it is for the tests after this one."""
+    name = f"{feed_server.__package__}.feed_server_reloaded"
+    spec = importlib.util.spec_from_file_location(name, feed_server.__file__)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -206,6 +208,30 @@ def test_a_long_enough_key_is_read_stripped(caplog: pytest.LogCaptureFixture):
         assert feed_server.read_key({"HERMES_DASHBOARD_FEED_KEY": "  \n"}) is None
     assert caplog.records == []
     assert feed_server.read_key({"HERMES_DASHBOARD_FEED_KEY": " " + "k" * 31 + " "}) is None
+
+
+def test_the_key_is_read_from_the_variable_key_env_names(caplog: pytest.LogCaptureFixture):
+    """Ruling R12: the setting's ``key_env`` names the variable; the default one is not read
+    then, and a short key's warning names the variable it came from."""
+    environ = {"PHONE_FEED_KEY": f" {KEY} ", feed_server.KEY_ENV: "d" * 64}
+    assert feed_server.read_key(environ, "PHONE_FEED_KEY") == KEY
+    assert feed_server.read_key({feed_server.KEY_ENV: KEY}, "PHONE_FEED_KEY") is None
+    with caplog.at_level(logging.WARNING, logger=LOGGER):
+        short = {"PHONE_FEED_KEY": "short", feed_server.KEY_ENV: KEY}
+        assert feed_server.read_key(short, "PHONE_FEED_KEY") is None
+    assert "PHONE_FEED_KEY must be 32 characters or more" in caplog.text
+    assert "short" not in caplog.text and feed_server.KEY_ENV not in caplog.text
+
+
+def test_key_env_is_a_variable_name_and_never_a_bot_token_s():
+    """The rule of a ``limits_sources`` entry's ``key_env``, in its words: a variable name of up
+    to 64 characters, and never a bot token's variable."""
+    for name in (feed_server.KEY_ENV, "PHONE_FEED_KEY", "_k1", "K" * 64):
+        assert feed_server.key_env_problem(name) is None, name
+    for value in ("", " ", "MY KEY", "1KEY", "K" * 65, 5, None, True, ["K"]):
+        assert feed_server.key_env_problem(value) == "key_env is not a variable name", value
+    for name in ("TELEGRAM_BOT_TOKEN", "HERMES_DASHBOARD_BOT_TOKEN", "my_bot_token"):
+        assert feed_server.key_env_problem(name) == "key_env names a bot token variable", name
 
 
 def test_a_port_is_an_int_from_1024_to_65535():

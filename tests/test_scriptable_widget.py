@@ -15,9 +15,12 @@ the small widget's one row the loudest; a bar per window with a number, its fill
 of the track, in the theme's bar colours (a gradient in ``neon``) or warn and crit by level; the
 Hermes and cron lines; the moment of the data; a refresh in five minutes; the key in the
 request's header and the Keychain only, never drawn and never cached; the cache holds the last
-good document, and a failed request draws it with ``⚠ stale`` beside the moment it came; without
-a cache ``⚠ No data`` and the reason class, never the URL; no key over plain ``http``; in the app
-a missing key, or a 404, is asked for and kept in the Keychain.
+good document, and a failed request draws it with ``⚠ stale``, the reason class and the moment it
+came; data older than two of its periods (``collected_at`` against the phone's clock, which the
+stub fixes per run) is ``⚠ stale`` with its mark muted, never green, and a document with no
+moment is never old; without a cache ``⚠ No data`` and the reason class, never the URL; no key
+over plain ``http``, and no redirect followed (the stub models ``Request.onRedirect`` as the
+docs say); in the app a missing key, or a 404, is asked for and kept in the Keychain.
 
 ``widgets/demo-feed.json`` is the document of demo state 14 in ``neon``; the test never writes
 into the tree: ``python tests/test_scriptable_widget.py --write-demo`` writes the file again.
@@ -33,7 +36,7 @@ import shutil
 import subprocess
 import sys
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -67,6 +70,12 @@ ATTENTION = {"small": 0, "medium": 2, "large": 3}
 ROWS = {"small": 1, "medium": 4, "large": 10}
 STALE = "⚠ stale"
 STALE_MINUTES = 25
+# The feed's mark for "unknown": what a stale document's mark is drawn as (no green for old data).
+MUTED_MARK = "⚪"
+# A phone's clock where the document has no moment of its own (``waiting``, ``unavailable``).
+SOME_DAY = "2026-12-15T09:00:00+00:00"
+# Where a redirect of the feed's address leads: a login page of another host.
+ELSEWHERE = "https://login.example/sign-in"
 REFRESH_MS = 5 * 60 * 1000
 # ``telegram`` has no colours of its own: the widget is white or black with the system.
 SYSTEM_BG = "dynamic(#ffffff,#000000)"
@@ -169,13 +178,49 @@ def documents() -> dict[str, dict[str, Any]]:
 
 def phone(name: str, family: str | None, *answers: dict[str, Any], **more: Any) -> dict[str, Any]:
     """A run of the stub: a widget of ``family`` with the URL as its parameter and the key in
-    the Keychain, the HTTP ``answers`` in order; ``more`` overrides any of it."""
-    run = {"name": name, "family": family, "widget_parameter": URL, "keychain": {KEY_NAME: KEY}}
+    the Keychain, the HTTP ``answers`` in order, the phone's clock at ``SOME_DAY``; ``more``
+    overrides any of it."""
+    run = {
+        "name": name,
+        "family": family,
+        "widget_parameter": URL,
+        "keychain": {KEY_NAME: KEY},
+        "now": SOME_DAY,
+    }
     return {**run, "answers": list(answers), **more}
+
+
+def clock(doc: dict[str, Any], seconds: float = 60) -> str:
+    """A phone's clock ``seconds`` after the document's moment (``SOME_DAY`` for none)."""
+    at = doc["collected_at"]
+    if at is None:
+        return SOME_DAY
+    return (datetime.fromisoformat(at) + timedelta(seconds=seconds)).isoformat()
+
+
+def is_old(doc: dict[str, Any], minutes_later: float = 0) -> bool:
+    """Whether a run whose clock starts a minute after the document's moment and moves
+    ``minutes_later`` finds the document older than two periods."""
+    return doc["collected_at"] is not None and 60 + minutes_later * 60 > 2 * doc["period_seconds"]
 
 
 def ok(body: str) -> dict[str, Any]:
     return {"status": 200, "body": body}
+
+
+# The feed's address answers with a redirect to another host: the widget never follows it.
+REDIRECT = {"status": 302, "redirect": ELSEWHERE}
+# A failure after a good document (cached, a minute old: not old by its period), and the reason
+# the stale line names for it.
+CACHED_FAILURES = [
+    ("http-404", {"status": 404}, "HTTP 404"),
+    ("offline", OFFLINE, "offline"),
+    ("http-503", {"status": 503}, "HTTP 503"),
+    ("redirect", REDIRECT, "HTTP 302"),
+]
+# The production period: a document is old past two of them, an hour.
+LONG_PERIOD = 1800
+LONG_FILE = "s14-neon-1800.json"
 
 
 def _no_data_runs() -> list[tuple[dict[str, Any], str]]:
@@ -183,6 +228,7 @@ def _no_data_runs() -> list[tuple[dict[str, Any], str]]:
     for family in FAMILIES:
         runs.append((phone(f"no-data/http/{family}", family, {"status": 503}), "HTTP 503"))
         runs.append((phone(f"no-data/offline/{family}", family, OFFLINE), "offline"))
+        runs.append((phone(f"no-data/redirect/{family}", family, REDIRECT), "HTTP 302"))
     return [
         *runs,
         (phone("no-data/no-key", "medium", keychain={}), "no key"),
@@ -202,6 +248,7 @@ APP_RUNS = [
         feed_url=URL,
         keychain={},
         alert_answers=[{"action": 0, "fields": [f" {NEW_KEY} "]}],
+        now=clock(demo_document()),
     ),
     phone(
         "app/404",
@@ -210,6 +257,7 @@ APP_RUNS = [
         ok(DEMO_FILE),
         feed_url=URL,
         alert_answers=[{"action": 0, "fields": [NEW_KEY]}],
+        now=clock(demo_document()),
     ),
     phone(
         "app/cancelled",
@@ -251,10 +299,11 @@ def reports(
         json.dumps({**docs[DEMO_FILE], "contract": 2}), encoding="utf-8"
     )
     (folder / "not-json.txt").write_text("<html>502 Bad Gateway</html>", encoding="utf-8")
-    runs = [run for run, _ in NO_DATA_RUNS] + APP_RUNS
+    (folder / LONG_FILE).write_text(json.dumps(long_document()), encoding="utf-8")
+    runs = [run for run, _ in NO_DATA_RUNS] + APP_RUNS + _cached_runs() + _old_runs()
     for family in FAMILIES:
-        for name in docs:
-            runs.append(phone(f"fresh/{family}/{name}", family, ok(name)))
+        for name, doc in docs.items():
+            runs.append(phone(f"fresh/{family}/{name}", family, ok(name), now=clock(doc)))
             runs.append(
                 phone(
                     f"stale/{family}/{name}",
@@ -263,9 +312,44 @@ def reports(
                     OFFLINE,
                     times=2,
                     minutes_between=STALE_MINUTES,
+                    now=clock(doc),
                 )
             )
     return run_stub(SCRIPT, folder, runs)
+
+
+def long_document() -> dict[str, Any]:
+    """Demo state 14 in ``neon`` at the production period, ``LONG_PERIOD``."""
+    st = demo_state()
+    return feed.build(
+        st.snapshot, now=st.now, period_seconds=LONG_PERIOD, zone=UTC, theme=DEMO_THEME
+    )
+
+
+def _cached_runs() -> list[dict[str, Any]]:
+    """A good document, then a failure a minute later: the cache drawn stale with the reason."""
+    now = clock(demo_document())
+    return [
+        phone(
+            f"cached/{name}", "medium", ok(DEMO_FILE), answer, times=2, minutes_between=1, now=now
+        )
+        for name, answer, _ in CACHED_FAILURES
+    ]
+
+
+def _old_runs() -> list[dict[str, Any]]:
+    """A good answer whose data is two periods old to the second (not stale) or a second more
+    (stale), at the tests' period and the production one; ``waiting`` years later."""
+    demo, long = demo_document(), long_document()
+    runs = [phone("old/waiting", "medium", ok(f"waiting-{DEMO_THEME}.json"), now="2031-01-01")]
+    for family in FAMILIES:
+        for tag, name, doc in (("60", DEMO_FILE, demo), ("1800", LONG_FILE, long)):
+            limit = 2 * doc["period_seconds"]
+            runs.append(phone(f"old/{family}/{tag}/at", family, ok(name), now=clock(doc, limit)))
+            runs.append(
+                phone(f"old/{family}/{tag}/past", family, ok(name), now=clock(doc, limit + 1))
+            )
+    return runs
 
 
 def last(report: dict[str, Any]) -> dict[str, Any]:
@@ -273,8 +357,10 @@ def last(report: dict[str, Any]) -> dict[str, Any]:
     return invocation
 
 
-def header(doc: dict[str, Any]) -> str:
-    return f"{doc['mark']} {doc['headline']}"
+def header(doc: dict[str, Any], old: bool = False) -> str:
+    """The top line: the mark (``MUTED_MARK`` for a document older than two periods) and the
+    headline."""
+    return f"{MUTED_MARK if old else doc['mark']} {doc['headline']}"
 
 
 def sent(report: dict[str, Any]) -> list[tuple[str, dict[str, str]]]:
@@ -358,12 +444,23 @@ def bars(node: dict[str, Any]) -> list[dict[str, Any]]:
     return found
 
 
-def stale_dates(node: dict[str, Any]) -> list[dict[str, Any]]:
-    """The dates on the line of ``⚠ stale``: how long ago the cached document came."""
+def stale_line(node: dict[str, Any]) -> list[dict[str, Any]]:
+    """The elements of the line of ``⚠ stale`` (none without it): the mark, the reason of a
+    failed request, how long ago the cached document came."""
     children = node.get("children", [])
     if any(child["type"] == "text" and child["text"] == STALE for child in children):
-        return [child for child in children if child["type"] == "date"]
-    return [date for child in children for date in stale_dates(child)]
+        return [child for child in children if child["type"] in ("text", "date")]
+    return [element for child in children for element in stale_line(child)]
+
+
+def stale_dates(node: dict[str, Any]) -> list[dict[str, Any]]:
+    """The dates on the line of ``⚠ stale``: how long ago the cached document came."""
+    return [element for element in stale_line(node) if element["type"] == "date"]
+
+
+def stale_texts(node: dict[str, Any]) -> list[str]:
+    """The words on the line of ``⚠ stale``: the mark and the reason of a failed request."""
+    return [element["text"] for element in stale_line(node) if element["type"] == "text"]
 
 
 def bar_colours(window: dict[str, Any], colors: dict[str, str]) -> list[str]:
@@ -422,8 +519,11 @@ def cron_line(doc: dict[str, Any]) -> str | None:
     return f"{line} · {cron['failing']} failing" if cron["failing"] else line
 
 
-def drawn_problems(doc: dict[str, Any], family: str, report: dict[str, Any]) -> list[str]:
-    """What is wrong with the widget the last run of ``report`` drew for ``doc``."""
+def drawn_problems(
+    doc: dict[str, Any], family: str, report: dict[str, Any], old: bool = False
+) -> list[str]:
+    """What is wrong with the widget the last run of ``report`` drew for ``doc``; ``old``: the
+    document is older than two periods by the phone's clock, so stale with its mark muted."""
     run = last(report)
     texts, widget = run["texts"], run["widget"]
     problems = [f"error: {error}" for error in report["errors"]]
@@ -432,8 +532,10 @@ def drawn_problems(doc: dict[str, Any], family: str, report: dict[str, Any]) -> 
     colors = doc["theme"]["colors"]
     if widget["background"] != (colors["bg"] if colors else SYSTEM_BG):
         problems.append(f"background {widget['background']}")
-    if header(doc) not in texts:
-        problems.append(f"no {header(doc)!r}")
+    if header(doc, old) not in texts:
+        problems.append(f"no {header(doc, old)!r}")
+    if old and (STALE not in texts or any("🟢" in text for text in texts)):
+        problems.append(f"old data not marked stale, or green: {texts}")
     room = ATTENTION[family]
     problems += [f"no attention {line!r}" for line in doc["attention"][:room] if line not in texts]
     problems += [f"attention {line!r} drawn" for line in doc["attention"][room:] if line in texts]
@@ -463,16 +565,22 @@ def drawn_problems(doc: dict[str, Any], family: str, report: dict[str, Any]) -> 
     return problems
 
 
-def stale_problems(report: dict[str, Any]) -> list[str]:
-    """``⚠ stale`` beside the moment the cache was written (the first run), moved back
-    ``STALE_MINUTES`` by the stub, in the relative style iOS keeps current."""
+def stale_problems(
+    report: dict[str, Any], reason: str, minutes: float = STALE_MINUTES
+) -> list[str]:
+    """``⚠ stale`` with the failure's ``reason`` (never the URL) beside the moment the cache
+    was written (the first run, ``minutes`` before the last on the stub's clock), in the relative
+    style iOS keeps current."""
     first, drawn = report["invocations"][0], last(report)
-    beside = [(date["date_ms"], date["style"]) for date in stale_dates(drawn["widget"] or {})]
-    shift = STALE_MINUTES * 60_000
-    earliest, latest = first["started_ms"] - shift, drawn["started_ms"] - shift
-    if len(beside) != 1 or beside[0][1] != "relative" or not earliest <= beside[0][0] <= latest:
-        return [f"stale mark {beside} in {drawn['texts']}"]
-    return []
+    widget = drawn["widget"] or {}
+    beside = [(date["date_ms"], date["style"]) for date in stale_dates(widget)]
+    written = first["started_ms"]
+    if drawn["started_ms"] - written != minutes * 60_000:
+        return [f"the clock moved {drawn['started_ms'] - written} ms, not {minutes} minutes"]
+    problems = [] if stale_texts(widget) == [STALE, reason] else [f"stale {stale_texts(widget)}"]
+    if beside != [(written, "relative")]:
+        problems.append(f"stale mark {beside} in {drawn['texts']}")
+    return problems
 
 
 def cache_problems(doc: dict[str, Any], report: dict[str, Any]) -> list[str]:
@@ -524,15 +632,68 @@ def test_every_document_is_drawn_in_every_size(
 def test_a_failed_request_draws_the_cache_as_stale(
     reports: dict[str, Any], docs: dict[str, dict[str, Any]], family: str
 ) -> None:
+    """Offline 25 minutes after a good answer: the cache with ``⚠ stale``, ``offline`` and the
+    moment it came; a document with a moment is then 26 minutes old, past two periods of 60 s,
+    so its mark is muted too."""
     problems = []
     for name, doc in docs.items():
         report = reports[f"stale/{family}/{name}"]
-        found = drawn_problems(doc, family, report) + cache_problems(doc, report)
-        found += stale_problems(report)
+        old = is_old(doc, STALE_MINUTES)
+        found = drawn_problems(doc, family, report, old) + cache_problems(doc, report)
+        found += stale_problems(report, "offline")
         if sent(report) != [(URL, bearer(KEY))] * 2:
             found.append(f"requests {sent(report)}")
         problems += [f"{name}: {problem}" for problem in found]
     assert not problems, failed(problems)
+
+
+@pytest.mark.parametrize(
+    ("name", "reason"),
+    [(name, reason) for name, _, reason in CACHED_FAILURES],
+    ids=[name for name, _, _ in CACHED_FAILURES],
+)
+def test_a_failure_with_a_cache_says_why_on_the_stale_line(
+    reports: dict[str, Any], name: str, reason: str
+) -> None:
+    """M1: a 404 (a rotated key) is not drawn as an outage: the stale line names the failure's
+    class, never the URL. A minute after a good answer the data is not old, so the mark stays;
+    a redirect is not followed, so nothing goes to its host."""
+    doc = demo_document()
+    report = reports[f"cached/{name}"]
+    problems = drawn_problems(doc, "medium", report) + cache_problems(doc, report)
+    problems += stale_problems(report, reason, minutes=1)
+    assert not problems, failed(problems)
+    assert sent(report) == [(URL, bearer(KEY))] * 2
+    assert not any("example" in text for text in last(report)["texts"])
+
+
+@pytest.mark.parametrize("family", FAMILIES)
+@pytest.mark.parametrize("tag", ["60", "1800"])
+def test_a_document_older_than_two_periods_is_stale_with_its_mark_muted(
+    reports: dict[str, Any], family: str, tag: str
+) -> None:
+    """F2: a ``200`` with old data (a stopped loop, an adapter away) is not drawn as fresh.
+    Two periods after ``collected_at`` to the second the document is fresh, its mark its own; a
+    second later ``⚠ stale`` with no reason and no moment of its own (the data's age is drawn
+    already), and the mark muted: no green. The period is the document's own."""
+    doc = demo_document() if tag == "60" else long_document()
+    at, past = reports[f"old/{family}/{tag}/at"], reports[f"old/{family}/{tag}/past"]
+    assert doc["mark"] == "🟢"
+    assert not drawn_problems(doc, family, at), failed(drawn_problems(doc, family, at))
+    assert STALE not in last(at)["texts"]
+    problems = drawn_problems(doc, family, past, old=True)
+    assert not problems, failed(problems)
+    widget = last(past)["widget"]
+    assert stale_texts(widget) == [STALE] and stale_dates(widget) == []
+    assert sent(past) == [(URL, bearer(KEY))]
+
+
+def test_a_document_with_no_moment_is_never_old(reports: dict[str, Any]) -> None:
+    """``collected_at`` null (``waiting``): "No data yet" as it is, years later too."""
+    doc = feed.waiting(period_seconds=60, theme=DEMO_THEME)
+    report = reports["old/waiting"]
+    assert not drawn_problems(doc, "medium", report), failed(drawn_problems(doc, "medium", report))
+    assert STALE not in last(report)["texts"]
 
 
 def drawn_names(doc: dict[str, Any], report: dict[str, Any]) -> list[str]:
@@ -677,6 +838,43 @@ def test_the_stub_refuses_what_the_docs_do_not_list(tmp_path: Path) -> None:
         "config.runsInApp is read-only",
     ]
     assert last(report)["texts"] == ["fine"] and last(report)["set_widget"] == 1
+
+
+REDIRECT_SCRIPT = """
+const request = new Request(args.widgetParameter);
+request.headers = { Authorization: "Bearer HEADER" };
+STOP
+await request.loadString();
+const widget = new ListWidget();
+widget.addText(String(request.response.statusCode));
+Script.setWidget(widget);
+"""
+
+
+@pytest.mark.parametrize(
+    ("stop", "status", "requests"),
+    [
+        ("", "200", [URL, ELSEWHERE]),
+        ("request.onRedirect = () => null;", "302", [URL]),
+        ("request.onRedirect = (next) => next;", "200", [URL, ELSEWHERE]),
+    ],
+    ids=["no-function-follows", "null-stops", "the-request-back-follows"],
+)
+def test_the_stub_redirects_as_the_docs_of_on_redirect_say(
+    tmp_path: Path, stop: str, status: str, requests: list[str]
+) -> None:
+    """The model behind F3: by default a redirect is followed with the request's headers;
+    ``onRedirect`` returning null stops it, and the request ends with the redirect's status;
+    returning the request it was given follows it. A green widget test without this proves
+    nothing about redirects."""
+    script = tmp_path / "redirect.js"
+    script.write_text(REDIRECT_SCRIPT.replace("STOP", stop), encoding="utf-8")
+    (tmp_path / "doc.json").write_text("{}", encoding="utf-8")
+    answers = [REDIRECT] if status == "302" else [REDIRECT, ok("doc.json")]
+    report = run_stub(script, tmp_path, [phone("redirect", "medium", *answers)])["redirect"]
+    assert report["errors"] == []
+    assert sent(report) == [(url, {"Authorization": "Bearer HEADER"}) for url in requests]
+    assert last(report)["texts"] == [status]
 
 
 def main(argv: list[str]) -> int:

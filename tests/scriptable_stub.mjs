@@ -3,11 +3,22 @@
 //   node tests/scriptable_stub.mjs <script.js> <dir>
 //
 // <dir>/runs.json lists the runs. A run is a phone: a widget family (null: run in the app), the
-// widget's parameter, the Keychain, the HTTP answers in order, the answers to alerts. The script
-// runs `times` times on that phone (files and Keychain kept, the clock moved `minutes_between`
-// between runs), each time in a fresh vm context with recording fakes as its globals. Out, on
-// stdout: one JSON array, per run its errors, the requests, the Keychain writes, the files, and
-// per invocation the widget as a tree, its texts and dates, the alerts, what was presented.
+// widget's parameter, the Keychain, the HTTP answers in order, the answers to alerts, and its
+// clock (`now`, ISO 8601; the real time when the stub starts if not given). The script runs
+// `times` times on that phone (files and Keychain kept, the clock moved `minutes_between` between
+// runs), each time in a fresh vm context with recording fakes as its globals and a `Date` that
+// stands still at the phone's clock (`Date.now()`, `new Date()`); a file's modification date is
+// that clock when it was written. Out, on stdout: one JSON array, per run its errors, the
+// requests, the Keychain writes, the files, and per invocation the widget as a tree, its texts
+// and dates, the alerts, what was presented.
+//
+// An HTTP answer is a status with a body file, `{ offline: true }`, or a redirect
+// (`{ status: 302, redirect: "<url>" }`). A redirect goes as the docs of `Request.onRedirect`
+// say: without the function it is followed, with the request's headers, and the next answer is
+// the one to the request it leads to; with it, the function gets the request about to be made
+// and returns it (or another) to follow it, or null to stop, and the request then completes
+// with the redirect's own status and an empty body. Only the first request's function is asked,
+// for every redirect in a row.
 //
 // The fakes have the members the docs list and no other: reading or setting any other member,
 // setting a read-only one, or a value of a type the docs do not take is an error of the run.
@@ -200,11 +211,27 @@ function elements(run) {
 
 function device(spec, dir) {
   const files = new Map();
+  const clock = spec.now == null ? Date.now() : Date.parse(spec.now);
+  const errors = Number.isNaN(clock) ? [`now: not a time: ${spec.now}`] : [];
   return {
-    spec, dir, files, errors: [], requests: [], keychainSets: [],
+    spec, dir, files, errors, requests: [], keychainSets: [], clock,
     keychain: { ...(spec.keychain || {}) },
     answers: [...(spec.answers || [])],
     alertAnswers: [...(spec.alert_answers || [])],
+  };
+}
+
+// The phone's clock as the script's `Date`: it stands still at `ms` for one invocation.
+function frozenDate(ms) {
+  return class extends Date {
+    constructor(...args) {
+      if (args.length === 0) super(ms);
+      else super(...args);
+    }
+
+    static now() {
+      return ms;
+    }
   };
 }
 
@@ -268,6 +295,7 @@ function fakes(phone, inv) {
       endPoint: want.kind("Point") },
   }));
   return {
+    Date: frozenDate(phone.clock),
     ListWidget,
     LinearGradient,
     WidgetStack: klass(run, "WidgetStack", null),
@@ -316,9 +344,10 @@ function fakes(phone, inv) {
 
 function request(run, phone, url) {
   check(run, "new Request(url)", want.string, url);
-  const answer = (n, parse) => {
+  // `to`: where this send goes, the request's own URL and headers or a redirect's.
+  const answer = (n, parse, to) => {
     const p = n.props;
-    phone.requests.push({ url: p.url, method: p.method ?? null, headers: { ...(p.headers || {}) },
+    phone.requests.push({ url: to.url, method: p.method ?? null, headers: { ...(to.headers || {}) },
       timeout: p.timeoutInterval ?? null });
     const next = phone.answers.shift();
     if (!next) {
@@ -327,10 +356,14 @@ function request(run, phone, url) {
     }
     if (next.offline) {
       // The message names the URL, as the system's does: the script must not show it.
-      return Promise.reject(new Error(`The Internet connection appears to be offline. (${p.url})`));
+      return Promise.reject(new Error(`The Internet connection appears to be offline. (${to.url})`));
+    }
+    if (next.redirect) {
+      const target = redirected(run, phone, n, { url: next.redirect, headers: to.headers });
+      if (target) return answer(n, parse, target);
     }
     const body = next.body ? fs.readFileSync(path.join(phone.dir, next.body), "utf8") : "";
-    n.response = { url: p.url, statusCode: next.status, mimeType: "application/json",
+    n.response = { url: to.url, statusCode: next.status, mimeType: "application/json",
       textEncodingName: "utf-8", headers: {}, cookies: [] };
     if (!parse) return Promise.resolve(body);
     try {
@@ -339,12 +372,32 @@ function request(run, phone, url) {
       return Promise.reject(error);
     }
   };
+  const own = (n) => ({ url: n.props.url, headers: n.props.headers });
   return make(run, "Request", {
     props: { url: want.string, method: want.string, headers: want.headers, body: want.any,
       timeoutInterval: want.number, allowInsecureRequest: want.bool, onRedirect: want.fn },
     readonly: { response: (n) => n.response ?? null },
-    methods: { loadString: (n) => answer(n, false), loadJSON: (n) => answer(n, true) },
+    methods: {
+      loadString: (n) => answer(n, false, own(n)),
+      loadJSON: (n) => answer(n, true, own(n)),
+    },
   }, { props: { url } });
+}
+
+// Where a redirect leads, as the docs of `onRedirect` say: followed with the same headers when
+// the first request has no function; else the request the function returns, or null (stopped).
+function redirected(run, phone, n, target) {
+  const hook = n.props.onRedirect;
+  if (typeof hook !== "function") return target;
+  const next = request(run, phone, target.url);
+  if (target.headers) next.headers = { ...target.headers };
+  const chosen = hook(next);
+  if (chosen === null) return null;
+  if (!isKind(chosen, "Request")) {
+    run.fail(`Request.onRedirect: wants a Request or null back, got ${shown(chosen)}`);
+    return null;
+  }
+  return { url: chosen.url, headers: chosen.headers };
 }
 
 function keychain(run, phone) {
@@ -388,7 +441,7 @@ function fileManager(run, phone) {
       writeString: (_, p, content) => {
         where("writeString(filePath)", p);
         where("writeString(content)", content);
-        phone.files.set(p, { content, modified: new Date() });
+        phone.files.set(p, { content, modified: new Date(phone.clock) });
       },
       modificationDate: (_, p) => {
         where("modificationDate(filePath)", p);
@@ -504,7 +557,7 @@ function within(promise, ms) {
 
 async function invoke(phone, code) {
   const inv = { setWidget: 0, completed: 0, presented: [], alerts: [], widget: null };
-  const started = Date.now();
+  const started = phone.clock;
   try {
     await within(code.runInContext(vm.createContext(fakes(phone, inv))), RUN_LIMIT_MS);
   } catch (error) {
@@ -538,10 +591,7 @@ async function runPhone(spec, dir, source, scriptPath) {
   const code = compile(text, scriptPath);
   const invocations = [];
   for (let i = 0; i < (spec.times ?? 1); i += 1) {
-    if (i > 0) {
-      const shift = (spec.minutes_between ?? 0) * 60000;
-      for (const file of phone.files.values()) file.modified = new Date(file.modified.getTime() - shift);
-    }
+    if (i > 0) phone.clock += (spec.minutes_between ?? 0) * 60000;
     invocations.push(await invoke(phone, code));
   }
   if (phone.answers.length) phone.errors.push(`${phone.answers.length} planned answer(s) never asked for`);
