@@ -1,0 +1,299 @@
+// Hermes dashboard: a Scriptable (https://scriptable.app) home-screen widget that draws the main
+// screen of the Hermes Telegram dashboard from its JSON feed (contract 1).
+//
+// Setup: turn the plugin's feed on (a port and a key) and put HTTPS in front of it (a reverse
+// proxy or a tunnel). Copy this file into Scriptable and run it once in the app: it asks for the
+// feed key and keeps it in the iOS Keychain, never in this file, the cache or the widget. Then add
+// a Scriptable widget, choose this script and put the feed URL in its Parameter (or in FEED_URL).
+//
+// iOS refreshes the widget about every 5 minutes. When the feed cannot be reached, the widget
+// draws the last good document with "⚠ stale" and how long ago it came; with nothing cached it
+// says "⚠ No data" and why (an HTTP status, "offline", "no key"), never the URL. A wrong key
+// gets a 404: run the script in the app and it asks for the key again.
+
+const FEED_URL = ""; // e.g. "https://example.com/dashboard-feed"; the widget's Parameter wins
+const KEY_NAME = "hermes-dashboard-feed-key"; // the Keychain entry of the key
+const CACHE_FILE = "hermes-dashboard-feed.json"; // the last good document, in the app's Library
+const CONTRACT = 1; // the version of the feed this script reads
+const REFRESH_MINUTES = 5;
+// What each size has room for: lines of "Needs attention", rows of limits, the bar's width.
+const LAYOUT = {
+  small: { attention: 0, rows: 1, bar: 110 },
+  medium: { attention: 2, rows: 4, bar: 150 },
+  large: { attention: 3, rows: 10, bar: 150 },
+};
+const BAR_HEIGHT = 6;
+const NAME_WIDTH = 92;
+// The screen's words for a cron state without counts.
+const CRON_WORDS = {
+  unknown: "no data", unsupported: "not observed",
+  stalled: "ticker silent", ticks_failing: "ticks failing",
+};
+
+async function main() {
+  const parameter = args.widgetParameter;
+  const url = (typeof parameter === "string" && parameter.trim()) || FEED_URL.trim();
+  let key = Keychain.contains(KEY_NAME) ? Keychain.get(KEY_NAME) : null;
+  if (!key && config.runsInApp) key = await askForKey("Paste the key of your dashboard feed.");
+  let result = await fetchFeed(url, key);
+  if (config.runsInApp && result.reason === "HTTP 404") {
+    const fresh = await askForKey("The feed answered 404: a wrong key or URL. Paste the key.");
+    if (fresh) result = await fetchFeed(url, fresh);
+  }
+  if (result.doc) saveCache(result.doc);
+  const stale = result.doc ? null : readCache(); // { doc, since }: the last good document
+  const doc = result.doc || (stale && stale.doc);
+  const family = familyOf();
+  const widget = doc ? drawFeed(doc, family, stale) : drawNoData(result.reason, family);
+  widget.refreshAfterDate = new Date(Date.now() + REFRESH_MINUTES * 60 * 1000);
+  if (config.runsInWidget) Script.setWidget(widget);
+  else await widget.presentMedium();
+  Script.complete();
+}
+
+// ---- The key, the feed and the cache
+
+async function askForKey(message) {
+  const alert = new Alert();
+  alert.title = "Hermes dashboard";
+  alert.message = message;
+  alert.addSecureTextField("feed key", "");
+  alert.addAction("Save");
+  alert.addCancelAction("Cancel");
+  if ((await alert.presentAlert()) !== 0) return null;
+  const key = alert.textFieldValue(0).trim();
+  if (key) Keychain.set(KEY_NAME, key);
+  return key || null;
+}
+
+// { doc } or { reason }: a class of failure, never an error's text (that can carry the URL).
+async function fetchFeed(url, key) {
+  if (!url) return { reason: "no feed URL" };
+  if (!/^https:\/\//i.test(url)) return { reason: "not https" };
+  if (!key) return { reason: "no key" };
+  const request = new Request(url);
+  request.headers = { Authorization: `Bearer ${key}` };
+  request.timeoutInterval = 20;
+  let body;
+  try {
+    body = await request.loadString();
+  } catch (error) {
+    return { reason: "offline" };
+  }
+  const status = request.response ? request.response.statusCode : 0;
+  if (status !== 200) return { reason: `HTTP ${status}` };
+  const doc = parse(body);
+  if (!doc) return { reason: "bad JSON" };
+  return doc.contract === CONTRACT ? { doc } : { reason: `contract ${doc.contract}` };
+}
+
+function parse(text) {
+  try {
+    const value = JSON.parse(text);
+    return value && typeof value === "object" ? value : null;
+  } catch (error) {
+    return null;
+  }
+}
+
+function cacheFile() {
+  const files = FileManager.local();
+  return { files, path: files.joinPath(files.libraryDirectory(), CACHE_FILE) };
+}
+
+function saveCache(doc) {
+  const { files, path } = cacheFile();
+  files.writeString(path, JSON.stringify(doc));
+}
+
+function readCache() {
+  const { files, path } = cacheFile();
+  const doc = files.fileExists(path) ? parse(files.readString(path)) : null;
+  return doc && doc.contract === CONTRACT ? { doc, since: files.modificationDate(path) } : null;
+}
+
+// ---- Drawing
+
+function familyOf() {
+  const family = config.widgetFamily;
+  if (LAYOUT[family]) return family;
+  if (family === "extraLarge" || family === "extraLargePortrait") return "large";
+  return config.runsInWidget ? "small" : "medium";
+}
+
+// Small: the headline, the first row, the moment. Medium and large: the headline with the
+// moment, what needs attention, the limits, the Hermes and cron line.
+function drawFeed(doc, family, stale) {
+  const colors = paletteOf(doc.theme);
+  const small = family === "small";
+  const widget = newWidget(colors);
+  const head = widget.addStack();
+  head.centerAlignContent();
+  addLine(head, `${doc.mark} ${doc.headline}`, colors.ink, 15, true);
+  head.addSpacer(null);
+  if (!small) addAge(head, doc.collected_at, colors.mut);
+  if (stale) {
+    const line = widget.addStack();
+    line.spacing = 4;
+    addLine(line, "⚠ stale", colors.warn, 11);
+    addAge(line, stale.since, colors.warn);
+    line.addSpacer(null);
+  }
+  for (const line of doc.attention.slice(0, LAYOUT[family].attention)) {
+    addLine(widget, line, colors.warn, 11);
+  }
+  widget.addSpacer(small ? null : 4);
+  const rows = rowsOf(doc);
+  const room = LAYOUT[family].rows;
+  const cut = !small && rows.length > room; // the last row then says how many more
+  const shown = rows.slice(0, cut ? room - 1 : room);
+  for (const row of shown) addRow(widget, row, colors, family);
+  if (cut) addLine(widget, `+${rows.length - shown.length} more`, colors.mut, 11);
+  widget.addSpacer(null);
+  if (small) addAge(widget, doc.collected_at, colors.mut);
+  else addFooter(widget, doc, colors);
+  return widget;
+}
+
+function drawNoData(reason, family) {
+  const colors = systemColors();
+  const widget = newWidget(colors);
+  addLine(widget, "⚠ No data", colors.warn, family === "small" ? 14 : 15, true);
+  addLine(widget, reason, colors.mut, 12);
+  return widget;
+}
+
+function newWidget(colors) {
+  const widget = new ListWidget();
+  widget.backgroundColor = colors.bg;
+  widget.setPadding(12, 14, 12, 14);
+  widget.spacing = 2;
+  return widget;
+}
+
+// The theme's colours from the feed, or the system's for "telegram" (no colours of its own).
+function paletteOf(theme) {
+  if (!theme || !theme.colors) return systemColors();
+  const colors = {};
+  for (const [token, hex] of Object.entries(theme.colors)) colors[token] = new Color(hex);
+  return colors;
+}
+
+function systemColors() {
+  const pair = (light, dark, a) => Color.dynamic(new Color(light, a), new Color(dark, a));
+  const ink = Color.dynamic(Color.black(), Color.white());
+  const bar = pair("#007aff", "#0a84ff", 1);
+  const bg = Color.dynamic(Color.white(), Color.black());
+  const [mut, trk] = [pair("#000000", "#ffffff", 0.65), pair("#000000", "#ffffff", 0.12)];
+  const [warn, crit] = [pair("#996c0f", "#ecbf62", 1), pair("#973033", "#ea8386", 1)];
+  return { bg, ink, val: ink, mut, trk, warn, crit, bar, bar2: bar };
+}
+
+function style(element, color, size, bold) {
+  element.font = bold ? Font.boldSystemFont(size) : Font.systemFont(size);
+  element.textColor = color;
+  element.lineLimit = 1;
+  element.minimumScaleFactor = 0.75;
+  return element;
+}
+
+function addLine(parent, text, color, size, bold) {
+  return style(parent.addText(text), color, size, bold);
+}
+
+// A moment relative to now ("12 minutes"), which iOS keeps current; nothing without a moment.
+function addAge(parent, moment, color) {
+  const at = moment ? new Date(moment) : null;
+  if (!at || Number.isNaN(at.getTime())) return;
+  style(parent.addDate(at), color, 11).applyRelativeStyle();
+}
+
+// A row per window with its share, or per provider with its words ("login expired").
+function rowsOf(doc) {
+  return doc.limits.flatMap((limit) => {
+    if (!limit.windows.length) {
+      const words = limit.state || "";
+      const level = words.startsWith("⚠") ? 1 : 0;
+      return [{ name: limit.provider, percent: null, words, level }];
+    }
+    return limit.windows.map((window) => ({
+      name: `${limit.provider} ${window.scope || window.label}`,
+      percent: window.used_percent,
+      words: window.note || "",
+      level: window.level,
+    }));
+  });
+}
+
+// The name, the bar, the share (or the words) at the right edge; small puts the bar under them.
+// Every row holds a flexible spacer, so it is as wide as the widget and starts at its left.
+function addRow(parent, row, colors, family) {
+  const small = family === "small";
+  const numbered = row.percent !== null;
+  const line = parent.addStack();
+  line.centerAlignContent();
+  line.spacing = 6;
+  const name = line.addStack();
+  if (!small) name.size = new Size(NAME_WIDTH, 0);
+  addLine(name, row.name, colors.ink, 12);
+  name.addSpacer(null);
+  if (numbered && !small) addBar(line, row, colors, LAYOUT[family].bar);
+  line.addSpacer(null);
+  const value = numbered ? `${row.level > 0 ? "⚠ " : ""}${row.percent}%` : row.words;
+  addLine(line, value, levelColor(row, colors), 12, numbered);
+  if (!numbered || !small) return;
+  const under = parent.addStack();
+  addBar(under, row, colors, LAYOUT.small.bar);
+  under.addSpacer(null);
+}
+
+// A bar: a track of a fixed width holding a fill whose width is the share.
+function addBar(parent, row, colors, width) {
+  const track = parent.addStack();
+  track.size = new Size(width, BAR_HEIGHT);
+  track.cornerRadius = BAR_HEIGHT / 2;
+  track.backgroundColor = colors.trk;
+  const fill = Math.round((width * Math.min(Math.max(row.percent, 0), 100)) / 100);
+  if (fill < 1) return; // a width of 0 would let the stack choose its own
+  const bar = track.addStack();
+  bar.size = new Size(fill, BAR_HEIGHT);
+  bar.cornerRadius = BAR_HEIGHT / 2;
+  const gradient = new LinearGradient();
+  const level = levelColor(row, colors); // one colour for a problem, the theme's bar else
+  gradient.colors = row.level > 0 ? [level, level] : [colors.bar, colors.bar2];
+  gradient.locations = [0, 1];
+  gradient.startPoint = new Point(0, 0.5);
+  gradient.endPoint = new Point(1, 0.5);
+  bar.backgroundGradient = gradient;
+  track.addSpacer(null);
+}
+
+// Crit for level 2, warn for level 1, else the value's colour (the words' for a row of words).
+function levelColor(row, colors) {
+  if (row.level >= 2) return colors.crit;
+  if (row.level === 1) return colors.warn;
+  return row.percent === null ? colors.mut : colors.val;
+}
+
+// "Hermes 0.21.3 · 0.21.5 available" on the left, "Cron 27 active · 1 failing" on the right.
+function addFooter(widget, doc, colors) {
+  const { hermes, cron } = doc;
+  const known = hermes && (hermes.running || hermes.latest);
+  if (!known && !cron) return;
+  const line = widget.addStack();
+  if (known) {
+    const running = hermes.running ? `Hermes ${hermes.running}` : "Hermes";
+    const update = hermes.behind > 0 && hermes.latest ? ` · ${hermes.latest} available` : "";
+    addLine(line, running + update, colors.mut, 11);
+  }
+  line.addSpacer(null);
+  if (cron) addLine(line, cronText(cron), cron.state === "ok" ? colors.mut : colors.warn, 11);
+}
+
+function cronText(cron) {
+  if (CRON_WORDS[cron.state]) return `Cron ${CRON_WORDS[cron.state]}`;
+  const active = `Cron ${cron.active || 0} active`;
+  return cron.failing > 0 ? `${active} · ${cron.failing} failing` : active;
+}
+
+await main();

@@ -1,0 +1,576 @@
+"""The Scriptable widget of the feed (1.1.3): ``widgets/scriptable/hermes-dashboard.js``.
+
+The script runs in Node on a fake of the Scriptable API, ``tests/scriptable_stub.mjs``, whose
+members are only those the Scriptable docs list: a call the docs do not have, a value of a type
+they do not take, or a script that throws fails here and not on a phone. Node runs the stub once
+for the module: every demo state in every theme, an edge document (the limits no demo state
+has), ``waiting`` and ``unavailable``, in the three widget sizes, fresh and with the request
+failing.
+
+Pinned: the theme's background (the system's for ``telegram``); the mark and the headline; the
+attention lines a size has room for; a row per window (or per provider's words) with its name
+and share, as many as the size has room for; a bar per window with a number, its fill the share
+of the track, in the theme's bar colours (a gradient in ``neon``) or warn and crit by level; the
+Hermes and cron lines; the moment of the data; a refresh in five minutes; the key in the
+request's header and the Keychain only, never drawn and never cached; the cache holds the last
+good document, and a failed request draws it with ``⚠ stale`` beside the moment it came; without
+a cache ``⚠ No data`` and the reason class, never the URL; no key over plain ``http``; in the app
+a missing key, or a 404, is asked for and kept in the Keychain.
+
+``widgets/demo-feed.json`` is the document of demo state 14 in ``neon``; the test never writes
+into the tree: ``python tests/test_scriptable_widget.py --write-demo`` writes the file again.
+Without ``node`` the module skips, unless ``CI`` is set: there it fails.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from dataclasses import replace
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parents[1]
+if __name__ == "__main__":
+    # Run as a script (``--write-demo``): the pythonpath of pyproject's pytest section is not set.
+    sys.path.insert(0, str(ROOT / "plugin" / "telegram_dashboard_probe"))
+
+import pytest  # noqa: E402
+
+from telegram_dashboard import feed, palettes, states  # noqa: E402
+from telegram_dashboard.schema import CapacitySummary, QuotaMetric, QuotaWindow  # noqa: E402
+
+SCRIPT = ROOT / "widgets" / "scriptable" / "hermes-dashboard.js"
+STUB = ROOT / "tests" / "scriptable_stub.mjs"
+DEMO = ROOT / "widgets" / "demo-feed.json"
+WRITE_DEMO = "python tests/test_scriptable_widget.py --write-demo"
+DEMO_STATE, DEMO_THEME = 14, "neon"
+DEMO_FILE = f"s{DEMO_STATE:02d}-{DEMO_THEME}.json"
+
+URL = "https://feed.example/dashboard-feed"
+PLAIN_URL = URL.replace("https:", "http:")
+KEY = "5f1c" * 16
+NEW_KEY = "a9e0" * 16
+KEY_NAME = "hermes-dashboard-feed-key"
+CACHE_NAME = "hermes-dashboard-feed.json"
+FAMILIES = ("small", "medium", "large")
+# What the script gives each size: lines of "Needs attention", rows of limits (the last row of a
+# cut list says how many more; the small one shows its first row only).
+ATTENTION = {"small": 0, "medium": 2, "large": 3}
+ROWS = {"small": 1, "medium": 4, "large": 10}
+STALE = "⚠ stale"
+STALE_MINUTES = 25
+REFRESH_MS = 5 * 60 * 1000
+# ``telegram`` has no colours of its own: the widget is white or black with the system.
+SYSTEM_BG = "dynamic(#ffffff,#000000)"
+# The screen's words for a cron state without counts.
+CRON_WORDS = {
+    "unknown": "no data",
+    "unsupported": "not observed",
+    "stalled": "ticker silent",
+    "ticks_failing": "ticks failing",
+}
+OFFLINE = {"offline": True}
+
+
+def _node_version() -> str:
+    node = shutil.which("node")
+    if node is None:
+        return "no-node"
+    done = subprocess.run(
+        [node, "--version"], capture_output=True, text=True, timeout=60, check=False
+    )
+    return done.stdout.strip() or "unknown"
+
+
+NODE_VERSION = _node_version()
+
+
+def node_path() -> str:
+    node = shutil.which("node")
+    if node is None:
+        if os.environ.get("CI"):
+            pytest.fail("node is not on PATH: CI runs the Scriptable widget on the stub")
+        pytest.skip("node is not on PATH")
+    return node
+
+
+def demo_state() -> states.State:
+    return next(st for st in states.all_states() if st.number == DEMO_STATE)
+
+
+def demo_document() -> dict[str, Any]:
+    st = demo_state()
+    return feed.build(st.snapshot, now=st.now, period_seconds=60, zone=UTC, theme=DEMO_THEME)
+
+
+def edge_document(theme: str) -> dict[str, Any]:
+    """Demo state 14 with the limits no demo state has: no share (no fill), a share rounded to
+    none, one used up, a window with words and no number, a provider without windows."""
+    windows = (
+        QuotaWindow("5h", 0.0),
+        QuotaWindow("7d", 100.0),
+        QuotaWindow("week", 0.2, scope="Fable"),
+        QuotaWindow("day", None, note="unlimited"),
+    )
+    quotas = (
+        QuotaMetric("Claude", "official", windows=windows),
+        QuotaMetric("Codex", "unavailable", detail="source unavailable"),
+    )
+    st = demo_state()
+    snapshot = replace(st.snapshot, capacity=CapacitySummary(quotas))
+    return feed.build(snapshot, now=st.now, period_seconds=60, zone=UTC, theme=theme)
+
+
+def demo_text() -> str:
+    return json.dumps(demo_document(), indent=2, ensure_ascii=False) + "\n"
+
+
+def documents() -> dict[str, dict[str, Any]]:
+    """Every demo state in every theme, the edge, ``waiting`` and ``unavailable``, by file."""
+    docs: dict[str, dict[str, Any]] = {}
+    for theme in palettes.THEMES:
+        for st in states.all_states():
+            docs[f"s{st.number:02d}-{theme}.json"] = feed.build(
+                st.snapshot, now=st.now, period_seconds=60, zone=UTC, theme=theme
+            )
+        docs[f"edge-{theme}.json"] = edge_document(theme)
+        docs[f"waiting-{theme}.json"] = feed.waiting(period_seconds=60, theme=theme)
+        docs[f"unavailable-{theme}.json"] = feed.unavailable(
+            "screen not built: KeyError", period_seconds=60, theme=theme
+        )
+    return docs
+
+
+def phone(name: str, family: str | None, *answers: dict[str, Any], **more: Any) -> dict[str, Any]:
+    """A run of the stub: a widget of ``family`` with the URL as its parameter and the key in
+    the Keychain, the HTTP ``answers`` in order; ``more`` overrides any of it."""
+    run = {"name": name, "family": family, "widget_parameter": URL, "keychain": {KEY_NAME: KEY}}
+    return {**run, "answers": list(answers), **more}
+
+
+def ok(body: str) -> dict[str, Any]:
+    return {"status": 200, "body": body}
+
+
+def _no_data_runs() -> list[tuple[dict[str, Any], str]]:
+    runs = []
+    for family in FAMILIES:
+        runs.append((phone(f"no-data/http/{family}", family, {"status": 503}), "HTTP 503"))
+        runs.append((phone(f"no-data/offline/{family}", family, OFFLINE), "offline"))
+    return [
+        *runs,
+        (phone("no-data/no-key", "medium", keychain={}), "no key"),
+        (phone("no-data/no-url", "medium", widget_parameter=None), "no feed URL"),
+        (phone("no-data/plain-http", "medium", widget_parameter=PLAIN_URL), "not https"),
+        (phone("no-data/not-json", "medium", ok("not-json.txt")), "bad JSON"),
+        (phone("no-data/contract-2", "medium", ok("contract-2.json")), "contract 2"),
+    ]
+
+
+NO_DATA_RUNS = _no_data_runs()
+APP_RUNS = [
+    phone(
+        "app/no-key",
+        None,
+        ok(DEMO_FILE),
+        feed_url=URL,
+        keychain={},
+        alert_answers=[{"action": 0, "fields": [f" {NEW_KEY} "]}],
+    ),
+    phone(
+        "app/404",
+        None,
+        {"status": 404},
+        ok(DEMO_FILE),
+        feed_url=URL,
+        alert_answers=[{"action": 0, "fields": [NEW_KEY]}],
+    ),
+    phone(
+        "app/cancelled",
+        None,
+        feed_url=URL,
+        keychain={},
+        alert_answers=[{"action": -1, "fields": [NEW_KEY]}],
+    ),
+]
+
+
+def run_stub(script: Path, folder: Path, runs: list[dict[str, Any]]) -> dict[str, Any]:
+    (folder / "runs.json").write_text(json.dumps(runs), encoding="utf-8")
+    done = subprocess.run(
+        [node_path(), str(STUB), str(script), str(folder)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=300,
+        check=False,
+    )
+    assert done.returncode == 0, f"the stub failed on node {NODE_VERSION}:\n{done.stderr}"
+    return {report["name"]: report for report in json.loads(done.stdout)}
+
+
+@pytest.fixture(scope="module")
+def docs() -> dict[str, dict[str, Any]]:
+    return documents()
+
+
+@pytest.fixture(scope="module")
+def reports(
+    docs: dict[str, dict[str, Any]], tmp_path_factory: pytest.TempPathFactory
+) -> dict[str, Any]:
+    folder = tmp_path_factory.mktemp("scriptable")
+    for name, doc in docs.items():
+        (folder / name).write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
+    (folder / "contract-2.json").write_text(
+        json.dumps({**docs[DEMO_FILE], "contract": 2}), encoding="utf-8"
+    )
+    (folder / "not-json.txt").write_text("<html>502 Bad Gateway</html>", encoding="utf-8")
+    runs = [run for run, _ in NO_DATA_RUNS] + APP_RUNS
+    for family in FAMILIES:
+        for name in docs:
+            runs.append(phone(f"fresh/{family}/{name}", family, ok(name)))
+            runs.append(
+                phone(
+                    f"stale/{family}/{name}",
+                    family,
+                    ok(name),
+                    OFFLINE,
+                    times=2,
+                    minutes_between=STALE_MINUTES,
+                )
+            )
+    return run_stub(SCRIPT, folder, runs)
+
+
+def last(report: dict[str, Any]) -> dict[str, Any]:
+    invocation: dict[str, Any] = report["invocations"][-1]
+    return invocation
+
+
+def header(doc: dict[str, Any]) -> str:
+    return f"{doc['mark']} {doc['headline']}"
+
+
+def sent(report: dict[str, Any]) -> list[tuple[str, dict[str, str]]]:
+    return [(request["url"], request["headers"]) for request in report["requests"]]
+
+
+def bearer(key: str) -> dict[str, str]:
+    return {"Authorization": f"Bearer {key}"}
+
+
+Row = tuple[str, dict[str, Any] | None, str]
+
+
+def rows(doc: dict[str, Any]) -> list[Row]:
+    """The rows of limits in order: the name, the window (``None`` for a provider's words) and
+    the value at the right (the share, ``⚠`` first on a problem, or the words)."""
+    out: list[Row] = []
+    for limit in doc["limits"]:
+        if not limit["windows"]:
+            out.append((limit["provider"], None, limit["state"] or ""))
+        for window in limit["windows"]:
+            name = f"{limit['provider']} {window['scope'] or window['label']}"
+            used = window["used_percent"]
+            mark = "⚠ " if window["level"] > 0 else ""
+            out.append((name, window, (window["note"] or "") if used is None else f"{mark}{used}%"))
+    return out
+
+
+def shown_rows(doc: dict[str, Any], family: str) -> tuple[list[Row], int]:
+    """The rows a size draws and how many it leaves out."""
+    every = rows(doc)
+    room = ROWS[family]
+    if family == "small" or len(every) <= room:
+        return every[:room], 0
+    return every[: room - 1], len(every) - room + 1
+
+
+def bars(node: dict[str, Any]) -> list[dict[str, Any]]:
+    """The bars of a drawn widget in order: a stack of a fixed width and height with a colour,
+    the track, holding the fill (a stack with a gradient) or nothing for no share."""
+    found: list[dict[str, Any]] = []
+    if node["type"] == "stack" and node["size"] and min(node["size"]) > 0 and node["background"]:
+        fills = [child for child in node["children"] if child["type"] == "stack"]
+        fill = fills[0] if fills else None
+        found.append(
+            {
+                "track": node["size"],
+                "color": node["background"],
+                "fills": len(fills),
+                "fill": fill["size"] if fill else None,
+                "colors": fill["gradient"]["colors"] if fill and fill["gradient"] else None,
+            }
+        )
+        return found
+    for child in node.get("children", []):
+        found.extend(bars(child))
+    return found
+
+
+def stale_dates(node: dict[str, Any]) -> list[dict[str, Any]]:
+    """The dates on the line of ``⚠ stale``: how long ago the cached document came."""
+    children = node.get("children", [])
+    if any(child["type"] == "text" and child["text"] == STALE for child in children):
+        return [child for child in children if child["type"] == "date"]
+    return [date for child in children for date in stale_dates(child)]
+
+
+def bar_colours(window: dict[str, Any], colors: dict[str, str]) -> list[str]:
+    if window["level"] >= 2:
+        return [colors["crit"], colors["crit"]]
+    if window["level"] == 1:
+        return [colors["warn"], colors["warn"]]
+    return [colors["bar"], colors["bar2"]]
+
+
+def bar_problems(doc: dict[str, Any], family: str, widget: dict[str, Any]) -> list[str]:
+    colors = doc["theme"]["colors"]
+    shown, _ = shown_rows(doc, family)
+    windows = [w for _, w, _ in shown if w is not None and w["used_percent"] is not None]
+    drawn = bars(widget)
+    if len(drawn) != len(windows):
+        return [f"{len(drawn)} bars for {len(windows)} windows with a number"]
+    problems = []
+    for window, bar in zip(windows, drawn, strict=True):
+        width, height = bar["track"]
+        share = width * min(max(window["used_percent"], 0), 100) / 100
+        fill = bar["fill"]
+        if share < 0.5:
+            if fill is not None:
+                problems.append(f"{window['label']}: a fill for no share")
+            continue
+        if bar["fills"] != 1 or fill is None or abs(fill[0] - share) > 1 or fill[1] != height:
+            problems.append(f"{window['label']}: fill {fill} in track {bar['track']} for {share}")
+        if colors and bar["colors"] != bar_colours(window, colors):
+            problems.append(f"{window['label']}: bar colours {bar['colors']}")
+        if colors and bar["color"] != colors["trk"]:
+            problems.append(f"{window['label']}: track {bar['color']}")
+        if not colors and len(bar["colors"] or []) != 2:
+            problems.append(f"{window['label']}: bar colours {bar['colors']}")
+    return problems
+
+
+def hermes_line(doc: dict[str, Any]) -> str | None:
+    hermes = doc["hermes"]
+    if hermes is None or not (hermes["running"] or hermes["latest"]):
+        return None
+    line = f"Hermes {hermes['running']}" if hermes["running"] else "Hermes"
+    behind = hermes["behind"] or 0
+    return f"{line} · {hermes['latest']} available" if behind > 0 and hermes["latest"] else line
+
+
+def cron_line(doc: dict[str, Any]) -> str | None:
+    cron = doc["cron"]
+    if cron is None:
+        return None
+    if cron["state"] in CRON_WORDS:
+        return f"Cron {CRON_WORDS[cron['state']]}"
+    line = f"Cron {cron['active'] or 0} active"
+    return f"{line} · {cron['failing']} failing" if cron["failing"] else line
+
+
+def drawn_problems(doc: dict[str, Any], family: str, report: dict[str, Any]) -> list[str]:
+    """What is wrong with the widget the last run of ``report`` drew for ``doc``."""
+    run = last(report)
+    texts, widget = run["texts"], run["widget"]
+    problems = [f"error: {error}" for error in report["errors"]]
+    if run["set_widget"] != 1 or run["presented"] or widget is None:
+        return [*problems, f"set_widget {run['set_widget']}, presented {run['presented']}"]
+    colors = doc["theme"]["colors"]
+    if widget["background"] != (colors["bg"] if colors else SYSTEM_BG):
+        problems.append(f"background {widget['background']}")
+    if header(doc) not in texts:
+        problems.append(f"no {header(doc)!r}")
+    room = ATTENTION[family]
+    problems += [f"no attention {line!r}" for line in doc["attention"][:room] if line not in texts]
+    problems += [f"attention {line!r} drawn" for line in doc["attention"][room:] if line in texts]
+    problems += bar_problems(doc, family, widget)
+    shown, more = shown_rows(doc, family)
+    drawn_rows = [text for name, _, value in shown for text in (name, value)]
+    problems += [f"no row text {text!r}" for text in drawn_rows if text not in texts]
+    if more and f"+{more} more" not in texts:
+        problems.append(f"no '+{more} more'")
+    footer = [hermes_line(doc), cron_line(doc)] if family != "small" else []
+    problems += [f"no {line!r}" for line in footer if line is not None and line not in texts]
+    at = doc["collected_at"]
+    beside = stale_dates(widget)
+    dates = [(date["date_ms"], date["style"]) for date in run["dates"] if date not in beside]
+    want = [(int(datetime.fromisoformat(at).timestamp() * 1000), "relative")] if at else []
+    if dates != want:
+        problems.append(f"dates {dates}, want {want}")
+    refresh = (widget["refresh_after_ms"] or 0) - run["started_ms"]
+    if not REFRESH_MS <= refresh <= REFRESH_MS + 10_000:
+        problems.append(f"refresh after {refresh} ms")
+    problems += [
+        f"secret drawn in {text!r}" for text in texts if KEY in text or "feed.example" in text
+    ]
+    return problems
+
+
+def stale_problems(report: dict[str, Any]) -> list[str]:
+    """``⚠ stale`` beside the moment the cache was written (the first run), moved back
+    ``STALE_MINUTES`` by the stub, in the relative style iOS keeps current."""
+    first, drawn = report["invocations"][0], last(report)
+    beside = [(date["date_ms"], date["style"]) for date in stale_dates(drawn["widget"] or {})]
+    shift = STALE_MINUTES * 60_000
+    earliest, latest = first["started_ms"] - shift, drawn["started_ms"] - shift
+    if len(beside) != 1 or beside[0][1] != "relative" or not earliest <= beside[0][0] <= latest:
+        return [f"stale mark {beside} in {drawn['texts']}"]
+    return []
+
+
+def cache_problems(doc: dict[str, Any], report: dict[str, Any]) -> list[str]:
+    """The cache: one file of the app's own, the document and nothing more."""
+    files = report["files"]
+    if len(files) != 1 or not next(iter(files)).endswith(f"/{CACHE_NAME}"):
+        return [f"files {list(files)}"]
+    content = next(iter(files.values()))
+    problems = [] if json.loads(content) == doc else ["the cache is not the document"]
+    if KEY in content or "feed.example" in content:
+        problems.append("the key or the URL in the cache")
+    return problems
+
+
+def failed(problems: list[str]) -> str:
+    return f"{len(problems)} problems:\n" + "\n".join(problems[:25])
+
+
+def test_the_demo_feed_is_the_document_of_state_14_in_neon() -> None:
+    actual = DEMO.read_text(encoding="utf-8") if DEMO.is_file() else None
+    assert actual == demo_text(), f"widgets/demo-feed.json is out of date: {WRITE_DEMO}"
+
+
+@pytest.mark.parametrize("version", [NODE_VERSION])
+def test_node_runs_the_stub(version: str) -> None:
+    """The test's id names the Node that runs the stub; it needs 18 or later."""
+    node_path()
+    match = re.fullmatch(r"v(\d+)\.\d+\.\d+", version)
+    assert match is not None and int(match.group(1)) >= 18, version
+
+
+@pytest.mark.parametrize("family", FAMILIES)
+def test_every_document_is_drawn_in_every_size(
+    reports: dict[str, Any], docs: dict[str, dict[str, Any]], family: str
+) -> None:
+    problems = []
+    for name, doc in docs.items():
+        report = reports[f"fresh/{family}/{name}"]
+        found = drawn_problems(doc, family, report) + cache_problems(doc, report)
+        if sent(report) != [(URL, bearer(KEY))]:
+            found.append(f"requests {sent(report)}")
+        if STALE in last(report)["texts"]:
+            found.append("a fresh document marked stale")
+        problems += [f"{name}: {problem}" for problem in found]
+    assert not problems, failed(problems)
+
+
+@pytest.mark.parametrize("family", FAMILIES)
+def test_a_failed_request_draws_the_cache_as_stale(
+    reports: dict[str, Any], docs: dict[str, dict[str, Any]], family: str
+) -> None:
+    problems = []
+    for name, doc in docs.items():
+        report = reports[f"stale/{family}/{name}"]
+        found = drawn_problems(doc, family, report) + cache_problems(doc, report)
+        found += stale_problems(report)
+        if sent(report) != [(URL, bearer(KEY))] * 2:
+            found.append(f"requests {sent(report)}")
+        problems += [f"{name}: {problem}" for problem in found]
+    assert not problems, failed(problems)
+
+
+@pytest.mark.parametrize(("run", "reason"), NO_DATA_RUNS, ids=[r["name"] for r, _ in NO_DATA_RUNS])
+def test_without_a_cache_the_widget_says_no_data_and_why(
+    reports: dict[str, Any], run: dict[str, Any], reason: str
+) -> None:
+    report = reports[run["name"]]
+    drawn = last(report)
+    assert report["errors"] == []
+    assert drawn["set_widget"] == 1 and drawn["alerts"] == []
+    assert drawn["texts"] == ["⚠ No data", reason]
+    assert report["files"] == {}
+    if reason in ("no key", "no feed URL", "not https"):
+        assert report["requests"] == []
+    else:
+        assert sent(report) == [(run["widget_parameter"], bearer(KEY))]
+
+
+def test_in_the_app_a_missing_key_is_asked_for_and_kept(reports: dict[str, Any]) -> None:
+    report = reports["app/no-key"]
+    drawn = last(report)
+    assert report["errors"] == []
+    assert [[field["secure"] for field in alert["fields"]] for alert in drawn["alerts"]] == [[True]]
+    assert report["keychain_sets"] == [[KEY_NAME, NEW_KEY]]
+    assert sent(report) == [(URL, bearer(NEW_KEY))]
+    assert drawn["presented"] == ["presentMedium"] and drawn["set_widget"] == 0
+    assert header(demo_document()) in drawn["texts"]
+    assert not any(NEW_KEY in text for text in drawn["texts"])
+
+
+def test_in_the_app_a_404_asks_for_the_key_again(reports: dict[str, Any]) -> None:
+    report = reports["app/404"]
+    drawn = last(report)
+    assert report["errors"] == []
+    assert len(drawn["alerts"]) == 1
+    assert report["keychain_sets"] == [[KEY_NAME, NEW_KEY]]
+    assert sent(report) == [(URL, bearer(KEY)), (URL, bearer(NEW_KEY))]
+    assert drawn["presented"] == ["presentMedium"]
+    assert header(demo_document()) in drawn["texts"]
+
+
+def test_in_the_app_a_cancelled_key_is_not_kept(reports: dict[str, Any]) -> None:
+    report = reports["app/cancelled"]
+    drawn = last(report)
+    assert report["errors"] == []
+    assert len(drawn["alerts"]) == 1 and report["keychain_sets"] == []
+    assert report["requests"] == []
+    assert drawn["texts"] == ["⚠ No data", "no key"]
+    assert drawn["presented"] == ["presentMedium"]
+
+
+BAD_SCRIPT = """
+const widget = new ListWidget();
+try { widget.backgroundColor = "#1c1028"; } catch (e) {}
+try { widget.addProgressBar(42); } catch (e) {}
+try { widget.addSpacer(); } catch (e) {}
+try { new Color("teal"); } catch (e) {}
+try { config.runsInApp = true; } catch (e) {}
+widget.addText("fine").textColor = Color.white();
+Script.setWidget(widget);
+"""
+
+
+def test_the_stub_refuses_what_the_docs_do_not_list(tmp_path: Path) -> None:
+    """The fake is as strict as the docs, or a green run here proves nothing."""
+    script = tmp_path / "bad.js"
+    script.write_text(BAD_SCRIPT, encoding="utf-8")
+    report = run_stub(script, tmp_path, [phone("bad", "medium")])["bad"]
+    assert [error.split(":")[0] for error in report["errors"]] == [
+        "ListWidget.backgroundColor",
+        "ListWidget.addProgressBar",
+        "ListWidget.addSpacer(length)",
+        "new Color(hex)",
+        "config.runsInApp is read-only",
+    ]
+    assert last(report)["texts"] == ["fine"] and last(report)["set_widget"] == 1
+
+
+def main(argv: list[str]) -> int:
+    if argv != ["--write-demo"]:
+        print(f"usage: {WRITE_DEMO}", file=sys.stderr)
+        return 2
+    DEMO.parent.mkdir(parents=True, exist_ok=True)
+    DEMO.write_text(demo_text(), encoding="utf-8", newline="\n")
+    print(f"wrote {DEMO.relative_to(ROOT).as_posix()}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -1,0 +1,88 @@
+{
+  "contract": 1,
+  "dashboard": "1.1.2",
+  "collected_at": "2026-09-26T21:00:00+00:00",
+  "period_seconds": 60,
+  "status": "normal",
+  "mark": "🟢",
+  "headline": "Healthy",
+  "attention": [],
+  "limits": [
+    {
+      "provider": "Claude",
+      "state": null,
+      "windows": [
+        {
+          "label": "5h",
+          "scope": null,
+          "used_percent": 42,
+          "resets_at": "2026-09-26T23:10:00+00:00",
+          "level": 0,
+          "note": null
+        },
+        {
+          "label": "7d",
+          "scope": null,
+          "used_percent": 67,
+          "resets_at": "2026-09-29T21:00:00+00:00",
+          "level": 0,
+          "note": null
+        }
+      ]
+    },
+    {
+      "provider": "Codex",
+      "state": null,
+      "windows": [
+        {
+          "label": "5h",
+          "scope": null,
+          "used_percent": 93,
+          "resets_at": "2026-09-26T22:20:00+00:00",
+          "level": 1,
+          "note": null
+        },
+        {
+          "label": "7d",
+          "scope": null,
+          "used_percent": 58,
+          "resets_at": "2026-10-01T21:00:00+00:00",
+          "level": 0,
+          "note": null
+        }
+      ]
+    }
+  ],
+  "hermes": {
+    "running": "0.21.3",
+    "latest": "0.21.5",
+    "behind": 2
+  },
+  "cron": {
+    "state": "ok",
+    "active": 27,
+    "paused": 3,
+    "failing": 0
+  },
+  "theme": {
+    "name": "neon",
+    "colors": {
+      "bg": "#1c1028",
+      "card": "#2a1836",
+      "line": "#43304f",
+      "ink": "#f6eeff",
+      "mut": "#b8a8c8",
+      "acc": "#f550b4",
+      "warn": "#ffd60a",
+      "crit": "#ff6a3d",
+      "bar": "#a068f0",
+      "val": "#48dce6",
+      "bar2": "#f550b4",
+      "on": "#1c1028",
+      "trk": "#3e2d4a",
+      "alw": "#553e2d",
+      "alc": "#552837"
+    }
+  },
+  "text": "🟢 Healthy · updated Sep 26 21:00 UTC\n\n✓ Gateway ✓ Telegram ✓ Backup ✓ Drift ✓ Cron\n\n🧠 LIMITS USED\nClaude 42% (2h10m) · 67% (3d)\n⚠️ Codex 93% (1h20m) · 58% (5d)\n\n🤖 Hermes 0.21.3 → 0.21.5"
+}
