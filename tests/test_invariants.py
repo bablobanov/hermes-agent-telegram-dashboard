@@ -2,7 +2,7 @@
 a later change cannot undo one of them quietly:
 
 1. in plugin mode the bot token is never read; delivery goes through the gateway's adapter
-2. the plugin listens on no port
+2. no port unless the owner sets ``feed`` with a valid key; then feed_server.py only, on 127.0.0.1
 3. ``drift_command`` runs as a list of arguments, never through a shell
 4. state is written through the engine's ``PluginState`` only (``HERMES_HOME/plugin-data/``)
 5. nothing outlives a disable: the one task is spawned through ``ctx.spawn_task``
@@ -14,7 +14,8 @@ invisible character), 12 in 0.10.1 (no word of the screen becomes a link or a co
 in 1.1.0 (issue #16: the usage facade's answers kept in the record are read field by field) and
 15 (the plain edits keep to the engine's pacing of the chat: no ``finalize``, nothing of its
 slot touched), 16 in 1.1.1 (no raw Bot API call; the engine's bot read for its id only) and 17
-(``disk.py`` makes one call, ``shutil.disk_usage``, and opens, writes, runs and logs nothing).
+(``disk.py`` makes one call, ``shutil.disk_usage``, and opens, writes, runs and logs nothing);
+2 narrowed in 1.1.3 (the feed of the phone widgets: a loopback server, off by default).
 
 These read the plugin's source. The live behaviour behind each is exercised elsewhere:
 ``test_probe_screen.py`` and ``test_probe_plugin.py`` (delivery through the adapter, the record
@@ -34,6 +35,12 @@ PACKAGE = PLUGIN_DIR / "telegram_dashboard"
 # The cron path (a separate bot, ``python -m telegram_dashboard``) owns its own token and its own
 # Bot API client; the plugin must not reach either.
 CRON_ONLY_MODULES = ("__main__", "telegram_api", "delivery")
+# The one module that may listen (property 2, 1.1.3), and what no other module may name: its
+# server's internals (the plugin reaches them through ``FeedServer`` only) and the standard
+# library's servers.
+FEED_SERVER = PACKAGE / "feed_server.py"
+FEED_SERVER_INTERNALS = frozenset({"_Server", "_Handler"})
+STDLIB_SERVERS = frozenset({"HTTPServer", "ThreadingHTTPServer", "TCPServer", "ThreadingTCPServer"})
 
 
 def _plugin_sources() -> list[tuple[Path, str]]:
@@ -74,12 +81,82 @@ def test_plugin_mode_never_reads_the_bot_token() -> None:
 
 
 def test_the_plugin_listens_on_no_port() -> None:
+    """Every source but ``feed_server.py``, whose one listener the next test pins."""
     for path, source in _plugin_sources():
+        if path == FEED_SERVER:
+            continue
         code = _code_only(source)
         assert not re.search(r"\bimport socket\b|\bfrom socket\b", code), path.name
         assert not re.search(r"http\.server|start_server|aiohttp\.web|\.listen\(|\.bind\(", code), (
             path.name
         )
+
+
+def _name(node: ast.AST) -> str:
+    """The name a call or a base class is written with: ``X`` or the last part of ``a.X``."""
+    if isinstance(node, ast.Name):
+        return node.id
+    return node.attr if isinstance(node, ast.Attribute) else ""
+
+
+def _is_super_init(node: ast.AST) -> bool:
+    return (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "__init__"
+        and isinstance(node.func.value, ast.Call)
+        and _name(node.func.value.func) == "super"
+    )
+
+
+def _server_constructions(tree: ast.Module) -> list[ast.Call]:
+    """Every call that makes a standard-library server: one by its name, or the
+    ``super().__init__`` of a class derived from one."""
+    calls: list[ast.Call] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ClassDef) and {_name(b) for b in node.bases} & STDLIB_SERVERS:
+            calls += [c for c in ast.walk(node) if isinstance(c, ast.Call) and _is_super_init(c)]
+        elif isinstance(node, ast.Call) and _name(node.func) in STDLIB_SERVERS:
+            calls.append(node)
+    return calls
+
+
+def _identifiers(source: str) -> set[str]:
+    """Every name, attribute, imported name and string constant: a class reached through
+    ``getattr`` or ``REQUIRED_API`` is a string."""
+    found: set[str] = set()
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Name):
+            found.add(node.id)
+        elif isinstance(node, ast.Attribute):
+            found.add(node.attr)
+        elif isinstance(node, ast.alias):
+            found.update(node.name.split("."))
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+            found.add(node.value)
+    return found
+
+
+def test_only_the_feed_server_binds_and_only_to_loopback() -> None:
+    """Property 2 since 1.1.3: ``feed_server.py`` alone makes a server, at ``(HOST, port)`` with
+    ``HOST`` the loopback address and assigned once; it binds nothing itself. No other module
+    names its server's internals or a standard-library server, nor imports ``socketserver``."""
+    from telegram_dashboard import feed_server
+
+    assert feed_server.HOST == "127.0.0.1"
+    source = FEED_SERVER.read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    addresses = [ast.unparse(call.args[0]) for call in _server_constructions(tree) if call.args]
+    assert addresses == ["(HOST, port)"], addresses
+    stores = [n for n in ast.walk(tree) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)]
+    assert [n.id for n in stores].count("HOST") == 1
+    code = _code_only(source)
+    assert not re.search(r"\bimport socket\b|\bfrom socket\b|\.listen\(|\.bind\(", code)
+    assert not re.search(r"server_address\s*=[^=]", code)
+    forbidden = FEED_SERVER_INTERNALS | STDLIB_SERVERS | {"socketserver"}
+    for path, other in _plugin_sources():
+        if path != FEED_SERVER:
+            assert not _identifiers(other) & forbidden, path.name
 
 
 def test_the_drift_command_runs_as_argv_without_a_shell() -> None:
