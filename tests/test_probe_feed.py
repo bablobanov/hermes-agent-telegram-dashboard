@@ -348,6 +348,45 @@ def test_reload_rebinds_the_port_and_serves_the_last_body(
     asyncio.run(scenario())
 
 
+def test_a_port_another_profile_used_serves_waiting_until_this_profile_publishes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, runtimes: list[Any]
+) -> None:
+    """Codex C2: the last document kept for a port is its profile's. Profile A publishes and is
+    unloaded; profile B (another home, another ``key_env`` and key) takes the same port with its
+    first publish held back (the adapter disconnected, so no tick composes): B's key gets
+    ``waiting``, never A's document, and A's key opens nothing. The other half, a reload of the
+    same profile serving its last document at once, is the reload test above."""
+    port, other = free_port(), "o" * 64
+    home_a, home_b = tmp_path / "a", tmp_path / "b"
+    home_a.mkdir()
+    home_b.mkdir()
+    first = _register(
+        load_plugin(), FakeContext(_settings(monkeypatch, home_a, feed={"port": port})), runtimes
+    )
+    adapter = FakeAdapter()
+
+    async def published() -> None:
+        await until(lambda: adapter.html_edits)
+        status, body = await asyncio.to_thread(_get, port)
+        assert status == 200 and json.loads(body)["collected_at"] is not None
+
+    _wired(first, adapter, published)
+    first.retire()
+    feed_b = {"port": port, "key_env": OWN_KEY_ENV}
+    settings_b = _settings(monkeypatch, home_b, key=None, feed=feed_b)
+    monkeypatch.setenv(OWN_KEY_ENV, other)
+    second = _register(load_plugin(), FakeContext(settings_b), runtimes)
+    held = FakeAdapter()
+    held.is_connected = False
+
+    async def held_back() -> None:
+        assert second.feed is not None and second.feed.bound_port == port
+        assert await asyncio.to_thread(_get, port, other) == (200, _waiting())
+        assert (await asyncio.to_thread(_get, port))[0] == 404
+
+    _wired(second, held, held_back)
+
+
 @pytest.mark.parametrize("stage", ["collector", "package"])
 def test_a_failed_compose_publishes_unknown(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, runtimes: list[Any], stage: str

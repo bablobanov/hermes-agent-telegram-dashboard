@@ -265,7 +265,9 @@ How the plugin answers:
 - the server starts where the tick loop starts, inside the gateway, never in `register()`: a
   `hermes` command in a terminal loads plugins too and binds nothing. A reconnect keeps the
   server; a reload of plugins closes it, and the new registration binds the port again and serves
-  the last document at once. After a reload with a new `theme`, that last document, in the old
+  its profile's last document at once. A port that another profile served before says
+  `No data yet` until this profile's first tick, whatever key opened it: a document is kept with
+  the profile that published it. After a reload with a new `theme`, that last document, in the old
   theme, is served until the next tick, up to one period. Each connection gets its own thread
   and carries one request, closed after the answer
 - the document is rebuilt on every tick from the snapshot that tick's screen was built from.
@@ -283,9 +285,9 @@ A widget tells freshness by `collected_at`, as the message does by its top line:
 serves the last document it was given, so a loop that stopped leaves an old `collected_at`, never
 a new one. The document advances only while the gateway's Telegram adapter is connected: a tick
 that waits for the adapter builds no screen, and the server keeps answering `200` with the last
-document. The Scriptable widget shows the age of the data and marks the document `⚠ stale`, its
-mark muted, once `collected_at` is older than two periods (`period_seconds`); the KWGT recipe
-shows the absolute `updated` stamp of the top line in `text`.
+document. The Scriptable widget shows the age of the data and, at each of its runs, marks the
+document `⚠ stale`, its mark muted, once `collected_at` is older than two periods
+(`period_seconds`); the KWGT recipe shows the absolute `updated` stamp of the top line in `text`.
 
 ### What the document holds
 
@@ -459,32 +461,43 @@ until their own limits for the app are lifted.
 draws the screen in the small, medium and large sizes, in the theme's colours (with `telegram`,
 the system's light or dark).
 
-1. Copy the script into Scriptable and run it once in the app: it asks for the key and keeps it
-   in the iOS Keychain as `hermes-dashboard-feed-key`, never in the script, its cache or the
-   widget. It sends the key as `Authorization: Bearer`, so the address carries none. A run in the
-   app does not see a widget's Parameter, so after saving the key this first run shows
-   `⚠ No data` and `no feed URL`: the key is kept all the same. With the address also in
-   `FEED_URL` at the top of the script, the run in the app shows the screen
-2. Add a Scriptable widget, choose the script, and put the address,
-   `https://dashboard.example.com/v1/feed`, in its Parameter. The script refuses an address that
-   is not `https`
+1. Copy the script into Scriptable, put the address, `https://dashboard.example.com/v1/feed`, in
+   `FEED_URL` at the top of the script, and run it once in the app: it asks for the key and keeps
+   it in the iOS Keychain for that address, never in the script, its cache or the widget. It
+   sends the key as `Authorization: Bearer`, so the address carries none. The run in the app
+   shows the screen. A run in the app does not see a widget's Parameter: without `FEED_URL` it has
+   no address to keep a key for, asks for nothing and shows `⚠ No data` and `no feed URL`
+2. Add a Scriptable widget, choose the script, and put the same address in its Parameter (or
+   leave the Parameter empty: `FEED_URL` serves). The script refuses an address that is not
+   `https`
+
+The key is kept per address, and so is the cache: the Keychain entry is
+`hermes-dashboard-feed-key-` and a digest of the address's origin and path, without the query
+(the cache file in Scriptable's Library is named the same way). A widget sends a key only to the
+address it was given for and draws only its own address's last document, so two widgets on two
+feeds never mix keys or data. A widget whose address has no key yet says `⚠ No data` and
+`no key`: a new address, a quick tunnel's after the tunnel restarts among them, asks for its key
+again. Put the new address in `FEED_URL` and run the script in the app.
 
 When the feed cannot be reached, the widget draws its last good document with `⚠ stale`, why
 (`HTTP 404`, `offline`) and how long ago it came; with nothing cached it says `⚠ No data` and why
 (`HTTP 404`, `offline`, `no key`, `not https`), never the address. Data older than two periods
 (`period_seconds`) is `⚠ stale` too, with its mark muted to ⚪, even when the feed answers: the
-document stops advancing while the gateway's Telegram adapter is away. The script follows no
-redirect, so the key never goes on to another address: an address that redirects shows its
-status (`HTTP 301`, `HTTP 302`). A 404 is a wrong key or address. To give the key
-again, put the address in `FEED_URL` at the top of the script as well and run the script in the
-app: on the 404 it asks for the key and keeps the new one. Without `FEED_URL` a run in the app
-has no address, gets no 404 and asks for nothing, since the Keychain already holds a key.
+document stops advancing while the gateway's Telegram adapter is away. Both are checked when the
+widget refreshes: between runs it keeps what it drew, a green mark included, and only the age
+moves. The script follows no redirect, so the key never goes on to another address: an address
+that redirects shows its status (`HTTP 301`, `HTTP 302`). A 404 is a wrong key or address. To give
+the key again, put the address in `FEED_URL` at the top of the script as well and run the script
+in the app: on the 404 it asks for the key and keeps the new one for that address. Without
+`FEED_URL` a run in the app has no address and asks for nothing.
 
-The script asks for its next run no sooner than 5 minutes after the last, and iOS decides when
-it comes ([`refreshAfterDate`](https://scriptable.app/docs/reference/listwidget/)): Apple puts a widget
+The script asks for its next run 5 minutes after the last, or at the moment the data turns stale
+when that comes sooner, and iOS decides when it comes
+([`refreshAfterDate`](https://scriptable.app/docs/reference/listwidget/)): Apple puts a widget
 viewed often at 40 to 70 refreshes a day, roughly every 15 to 60 minutes
-([WidgetKit](https://developer.apple.com/documentation/widgetkit/keeping-a-widget-up-to-date)).
-The age on the widget is that of the data, and iOS keeps it current between runs.
+([WidgetKit](https://developer.apple.com/documentation/widgetkit/keeping-a-widget-up-to-date)), so
+a run may come later than asked, and `⚠ stale` with it. The age on the widget is that of the
+data, and iOS keeps it current between runs.
 
 ## Freshness is a load-bearing requirement
 
@@ -620,9 +633,10 @@ carry the full story.
   tick loop starts, never in `register()`, so a `hermes` command that loads plugins binds
   nothing; it serves from a daemon thread (`telegram-dashboard-feed`) and one thread per
   connection; a reconnect keeps it, an unload closes it and frees the port. The last document of
-  each port lives in a second module object of the plugin's own in `sys.modules`,
-  `_telegram_dashboard_probe_feed`, made at the first publish, so a server started after a reload
-  serves it at once ("On your phone's home screen").
+  each port lives, with the profile that published it, in a second module object of the plugin's
+  own in `sys.modules`, `_telegram_dashboard_probe_feed`, made at the first publish, so a server
+  started after a reload of that profile serves it at once and one of another profile on the same
+  port never does ("On your phone's home screen").
 
 **What it sends over the network**
 

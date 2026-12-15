@@ -18,8 +18,12 @@ this is where the agent's data first meets the internet. The rules:
 Bytes in, bytes out: the server never builds a document, it serves what ``publish`` was last
 given, or ``waiting`` before that. The bodies live in a plain module in ``sys.modules``
 (``HOLDER_MODULE``), which outlives a plugin reload, so a server started after one serves the
-last body at once. The body is published from the gateway's event loop and read from the
-handler threads: swapping an immutable ``bytes`` in a dict needs no lock.
+last body at once. Each port's body is kept with its owner, the profile that published it (the
+plugin's registry key of the profile, which a reload of that profile keeps): a server serves a
+kept body only for its own owner, so a port another profile used and freed says ``waiting``
+until this profile's first publish, never that profile's document to this one's key. The body
+is published from the gateway's event loop and read from the handler threads: swapping an
+immutable ``(owner, bytes)`` pair in a dict needs no lock.
 
 Standard library only; of the package, only the rule of a ``key_env`` (``external``) is
 imported here, and ``feed.py`` is not.
@@ -91,17 +95,29 @@ def read_key(environ: Mapping[str, str], name: str = KEY_ENV) -> str | None:
     return key
 
 
-def _bodies() -> dict[int, bytes]:
-    """The holder's bodies by port, the holder made on first use. Only ``publish`` calls this
-    (the gateway's event loop): a handler thread reads the holder and never makes one."""
+def _bodies() -> dict[int, tuple[str, bytes]]:
+    """The holder's bodies by port, each with its owner, the holder made on first use. Only
+    ``publish`` calls this (the gateway's event loop): a handler thread reads the holder and
+    never makes one."""
     bodies = getattr(sys.modules.get(HOLDER_MODULE), "bodies", None)
     if isinstance(bodies, dict):
         return bodies
-    fresh: dict[int, bytes] = {}
+    fresh: dict[int, tuple[str, bytes]] = {}
     holder = types.ModuleType(HOLDER_MODULE, "telegram_dashboard_probe: the feed's last bodies")
     vars(holder)["bodies"] = fresh
     sys.modules[HOLDER_MODULE] = holder
     return fresh
+
+
+def _kept(port: int, owner: str) -> bytes | None:
+    """The body kept for ``port`` when ``owner`` published it; ``None`` for none, another
+    owner's, or anything else in the holder."""
+    bodies = getattr(sys.modules.get(HOLDER_MODULE), "bodies", None)
+    kept = bodies.get(port) if isinstance(bodies, dict) else None
+    if not isinstance(kept, tuple) or len(kept) != 2 or kept[0] != owner:
+        return None
+    body = kept[1]
+    return body if isinstance(body, bytes) else None
 
 
 def _bearer(value: str) -> str:
@@ -131,8 +147,8 @@ class _Server(ThreadingHTTPServer):
     # lets a reload rebind the port while closed connections linger in TIME_WAIT.
     allow_reuse_address = os.name != "nt"
 
-    def __init__(self, port: int, key: bytes, waiting: bytes) -> None:
-        self.port, self.key, self.waiting = port, key, waiting
+    def __init__(self, port: int, key: bytes, waiting: bytes, owner: str) -> None:
+        self.port, self.key, self.waiting, self.owner = port, key, waiting, owner
         super().__init__((HOST, port), _Handler)
 
     def server_bind(self) -> None:
@@ -151,10 +167,10 @@ class _Server(ThreadingHTTPServer):
         return bool(same) and all(same)
 
     def body(self) -> bytes:
-        """The last body published for this port, else ``waiting``."""
-        bodies = getattr(sys.modules.get(HOLDER_MODULE), "bodies", None)
-        body = bodies.get(self.port) if isinstance(bodies, dict) else None
-        return body if isinstance(body, bytes) else self.waiting
+        """The last body this server's owner published for this port, else ``waiting``: a
+        body another profile left on the port is never served."""
+        body = _kept(self.port, self.owner)
+        return self.waiting if body is None else body
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -215,11 +231,13 @@ class _Handler(BaseHTTPRequestHandler):
 
 
 class FeedServer:
-    """The feed on ``HOST:port`` behind ``key``: ``start`` binds and serves in a daemon thread,
-    ``publish`` swaps the body, ``close`` stops it. Nothing here logs the key."""
+    """The feed on ``HOST:port`` behind ``key`` for the profile ``owner`` (the plugin's registry
+    key of it, which a reload of the profile keeps): ``start`` binds and serves in a daemon
+    thread, ``publish`` swaps the body, ``close`` stops it. Nothing here logs the key."""
 
-    def __init__(self, port: int, key: str, waiting: bytes) -> None:
+    def __init__(self, port: int, key: str, waiting: bytes, *, owner: str) -> None:
         self.port = port
+        self._owner = owner
         # An environment value can carry undecodable bytes as surrogates: such a key matches no
         # request (a request's key is valid UTF-8) and does not raise here.
         self._key = key.encode("utf-8", "surrogateescape")
@@ -234,7 +252,7 @@ class FeedServer:
         if self._server is not None:
             return True
         try:
-            server = _Server(self.port, self._key, self._waiting)
+            server = _Server(self.port, self._key, self._waiting, self._owner)
         except OSError as exc:
             logger.warning("feed: port %s not bound: %s", self.port, _errno_name(exc))
             return False
@@ -249,9 +267,9 @@ class FeedServer:
         return True
 
     def publish(self, body: bytes) -> None:
-        """The body every keyed request gets from now on, by this server or the next on the
-        port (after a reload too)."""
-        _bodies()[self.port] = body
+        """The body every keyed request gets from now on, by this server or the next of the
+        same owner on the port (after a reload too), kept with the owner."""
+        _bodies()[self.port] = (self._owner, body)
 
     def close(self) -> None:
         """Stops serving and frees the port, waiting at most ``JOIN_SECONDS`` for the thread; a

@@ -504,8 +504,10 @@ def _get(port: int) -> tuple[int, bytes]:
 
 
 def _published(port: int) -> bytes | None:
+    """The body last published for ``port``; the holder keeps it with its owner, the profile."""
     bodies = getattr(sys.modules.get(feed_server.HOLDER_MODULE), "bodies", None)
-    body = bodies.get(port) if isinstance(bodies, dict) else None
+    kept = bodies.get(port) if isinstance(bodies, dict) else None
+    body = kept[1] if isinstance(kept, tuple) and len(kept) == 2 else None
     return body if isinstance(body, bytes) else None
 
 

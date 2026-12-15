@@ -88,12 +88,14 @@ agent runs. It starts where a registration
 starts its loop (``_start``: the first wire, a takeover), never in ``register()``: every Hermes
 process that loads plugins registers them (a CLI chat, ``hermes plugins``), only the gateway runs
 the loop, so only the gateway binds the port and names a missing key. A reconnect keeps the
-server, the unload closes it, and the next registration binds the port again and serves the last
-document at once (the documents outlive a reload). Every tick that composes publishes the
-screen's document, or ``unavailable`` with the notice's reason; a failure in the feed's code
-publishes ``unavailable`` with its class and never touches the screen. A tick that waits for the
-Telegram adapter composes nothing, so the document stops advancing: a widget tells that by
-``collected_at``. Its modules are imported apart from the screen's (``import_feed``).
+server, the unload closes it, and the next registration binds the port again and serves its
+profile's last document at once (the documents outlive a reload, each kept with the profile that
+published it: a port another profile used says ``waiting`` until this profile publishes). Every
+tick that composes publishes the screen's document, or ``unavailable`` with the notice's reason;
+a failure in the feed's code publishes ``unavailable`` with its class and never touches the
+screen. A tick that waits for the Telegram adapter composes nothing, so the document stops
+advancing: a widget tells that by ``collected_at``. Its modules are imported apart from the
+screen's (``import_feed``).
 
 The ``telegram_dashboard`` package is looked up beside this file first (the deployment copies
 both directories into the same plugin folder), then in the interpreter. Settings come from the
@@ -1707,7 +1709,9 @@ class ProbeRuntime:
             return
         period, theme = self._render_period(), self.settings.feed_theme
         waiting = api.feed.encode(api.feed.waiting(period_seconds=period, theme=theme))
-        server = api.feed_server.FeedServer(port, key, waiting)
+        # The owner of the bodies this server publishes and serves: the profile's registry key,
+        # which a reload of the same profile keeps and another profile never has.
+        server = api.feed_server.FeedServer(port, key, waiting, owner=self.key)
         if not server.start():
             return
         self.feed, self._feed_api = server, api

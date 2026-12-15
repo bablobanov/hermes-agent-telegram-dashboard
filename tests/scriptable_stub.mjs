@@ -8,9 +8,11 @@
 // `times` times on that phone (files and Keychain kept, the clock moved `minutes_between` between
 // runs), each time in a fresh vm context with recording fakes as its globals and a `Date` that
 // stands still at the phone's clock (`Date.now()`, `new Date()`); a file's modification date is
-// that clock when it was written. Out, on stdout: one JSON array, per run its errors, the
-// requests, the Keychain writes, the files, and per invocation the widget as a tree, its texts
-// and dates, the alerts, what was presented.
+// that clock when it was written. Instead of `times`, `steps` lists the invocations, each with its
+// own `family`, `widget_parameter` and `feed_url` over the run's: several widgets of one phone,
+// and the app, sharing its Keychain and its files. Out, on stdout: one JSON array, per run its
+// errors, the requests, the Keychain writes, the files, and per invocation the widget as a tree,
+// its texts and dates, the alerts, what was presented, its own requests and Keychain writes.
 //
 // An HTTP answer is a status with a body file, `{ offline: true }`, or a redirect
 // (`{ status: 302, redirect: "<url>" }`). A redirect goes as the docs of `Request.onRedirect`
@@ -237,7 +239,7 @@ function frozenDate(ms) {
 
 function fakes(phone, inv) {
   const run = { fail: (message) => phone.errors.push(message) };
-  const inApp = phone.spec.family === null;
+  const inApp = inv.view.family === null;
   const { container } = elements(run);
   const color = (hex, alpha) => {
     check(run, "new Color(hex)", (v) => (typeof v === "string" && HEX.test(v)) || "a hex colour", hex);
@@ -327,12 +329,12 @@ function fakes(phone, inv) {
         runsInApp: () => inApp, runsInWidget: () => !inApp, runsInAccessoryWidget: () => false,
         runsInActionExtension: () => false, runsWithSiri: () => false,
         runsInNotification: () => false, runsFromHomeScreen: () => false,
-        widgetFamily: () => phone.spec.family,
+        widgetFamily: () => inv.view.family,
       },
     }),
     args: make(run, "args", {
       readonly: {
-        widgetParameter: () => (inApp ? null : phone.spec.widget_parameter ?? null),
+        widgetParameter: () => (inApp ? null : inv.view.widget_parameter ?? null),
         all: () => [], fileURLs: () => [], images: () => [], length: () => 0,
         notification: () => null, plainTexts: () => [], queryParameters: () => ({}),
         shortcutParameter: () => null, siriShortcutArguments: () => ({}), urls: () => [],
@@ -555,9 +557,10 @@ function within(promise, ms) {
   return Promise.race([promise, limit]).finally(() => clearTimeout(timer));
 }
 
-async function invoke(phone, code) {
-  const inv = { setWidget: 0, completed: 0, presented: [], alerts: [], widget: null };
+async function invoke(phone, code, view) {
+  const inv = { view, setWidget: 0, completed: 0, presented: [], alerts: [], widget: null };
   const started = phone.clock;
+  const [requested, written] = [phone.requests.length, phone.keychainSets.length];
   try {
     await within(code.runInContext(vm.createContext(fakes(phone, inv))), RUN_LIMIT_MS);
   } catch (error) {
@@ -567,6 +570,7 @@ async function invoke(phone, code) {
   return {
     started_ms: started, set_widget: inv.setWidget, completed: inv.completed,
     presented: inv.presented, alerts: inv.alerts, widget,
+    requests: phone.requests.slice(requested), keychain_sets: phone.keychainSets.slice(written),
     texts: widget ? walk(widget, "text").map((t) => t.text) : [],
     dates: widget ? walk(widget, "date") : [],
   };
@@ -581,18 +585,30 @@ function compile(source, scriptPath) {
   return compiled.get(source);
 }
 
+// The invocations of a run: its `steps` over the run's own family, parameter and FEED_URL, else
+// the run's own `times` times.
+function stepsOf(spec) {
+  const own = { family: spec.family, widget_parameter: spec.widget_parameter, feed_url: spec.feed_url };
+  if (!Array.isArray(spec.steps)) return Array.from({ length: spec.times ?? 1 }, () => own);
+  return spec.steps.map((step) => ({ ...own, ...step }));
+}
+
+// The script as one invocation runs it: with the step's FEED_URL when it gives one.
+function scriptOf(phone, view, source, scriptPath) {
+  let text = source;
+  if (view.feed_url != null) {
+    if (!FEED_URL_LINE.test(source)) phone.errors.push('the script has no line `const FEED_URL = "…";`');
+    text = source.replace(FEED_URL_LINE, `const FEED_URL = ${JSON.stringify(view.feed_url)};`);
+  }
+  return compile(text, scriptPath);
+}
+
 async function runPhone(spec, dir, source, scriptPath) {
   const phone = device(spec, dir);
-  let text = source;
-  if (spec.feed_url != null) {
-    if (!FEED_URL_LINE.test(source)) phone.errors.push('the script has no line `const FEED_URL = "…";`');
-    text = source.replace(FEED_URL_LINE, `const FEED_URL = ${JSON.stringify(spec.feed_url)};`);
-  }
-  const code = compile(text, scriptPath);
   const invocations = [];
-  for (let i = 0; i < (spec.times ?? 1); i += 1) {
+  for (const [i, view] of stepsOf(spec).entries()) {
     if (i > 0) phone.clock += (spec.minutes_between ?? 0) * 60000;
-    invocations.push(await invoke(phone, code));
+    invocations.push(await invoke(phone, scriptOf(phone, view, source, scriptPath), view));
   }
   if (phone.answers.length) phone.errors.push(`${phone.answers.length} planned answer(s) never asked for`);
   if (phone.alertAnswers.length) phone.errors.push(`${phone.alertAnswers.length} planned alert answer(s) never used`);

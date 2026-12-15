@@ -3,7 +3,8 @@
 Pinned, on real sockets: the key in ``Authorization: Bearer`` or the query opens the feed, one
 value only; anything else (path, method, missing, wrong, repeated or disagreeing key, a request
 line over 2048 bytes, a malformed line, HTTP/0.9) is an empty 404 with its status line; the published body with its headers, ``waiting``
-before any publish, the last body after a reload; nothing of a request in any log or on stderr,
+before any publish, the last body after a reload of the same owner and never a body another
+owner (profile) left on the port; nothing of a request in any log or on stderr,
 a failing request included; an idle connection holds nobody; a short key and a bad port are
 refused; a busy port is one warning naming the errno; ``close`` stops the thread, twice is safe.
 """
@@ -26,6 +27,8 @@ import pytest
 from telegram_dashboard import feed_server
 
 KEY = "k" * 64
+# The profile a server serves (the plugin gives its registry key, the state file's path).
+OWNER = "profile-a"
 LOGGER = "hermes.plugins.telegram_dashboard_probe"
 
 # What a test opened: closed after it, so no socket is left to the garbage collector.
@@ -58,7 +61,7 @@ def servers() -> Iterator[list[feed_server.FeedServer]]:
 
 @pytest.fixture
 def server(servers: list[feed_server.FeedServer]) -> feed_server.FeedServer:
-    started = feed_server.FeedServer(0, KEY, waiting=b"{}")
+    started = feed_server.FeedServer(0, KEY, waiting=b"{}", owner=OWNER)
     servers.append(started)
     assert started.start() is True
     return started
@@ -187,7 +190,7 @@ def test_a_busy_port_is_a_warning_not_an_error(
     caplog: pytest.LogCaptureFixture,
 ):
     assert server.bound_port is not None
-    second = feed_server.FeedServer(server.bound_port, KEY, waiting=b"{}")
+    second = feed_server.FeedServer(server.bound_port, KEY, waiting=b"{}", owner=OWNER)
     servers.append(second)
     with caplog.at_level(logging.WARNING, logger=LOGGER):
         assert second.start() is False and "not bound" in caplog.text
@@ -315,16 +318,38 @@ def test_a_server_started_after_a_reload_serves_the_last_body(
     servers: list[feed_server.FeedServer],
 ):
     port = free_port()
-    first = feed_server.FeedServer(port, KEY, waiting=b"{}")
+    first = feed_server.FeedServer(port, KEY, waiting=b"{}", owner=OWNER)
     servers.append(first)
     assert first.start() is True
     assert get(first, f"/v1/feed?key={KEY}").read() == b"{}"
     first.publish(b'{"n":1}')
     first.close()
-    second = reloaded().FeedServer(port, KEY, waiting=b'{"waiting":true}')
+    second = reloaded().FeedServer(port, KEY, waiting=b'{"waiting":true}', owner=OWNER)
     servers.append(second)
     assert second.start() is True
     assert get(second, f"/v1/feed?key={KEY}").read() == b'{"n":1}'
+
+
+def test_a_body_another_profile_left_on_the_port_is_never_served(
+    servers: list[feed_server.FeedServer],
+):
+    """Codex C2: the body kept for a port goes with the profile that published it. Profile A
+    publishes and closes; profile B, another key, starts on the same port and has not published
+    yet: B's key gets B's ``waiting``, never A's document, and B's own body from its first
+    publish on."""
+    port, other = free_port(), "o" * 64
+    first = feed_server.FeedServer(port, KEY, waiting=b"{}", owner=OWNER)
+    servers.append(first)
+    assert first.start() is True
+    first.publish(b'{"profile":"a"}')
+    first.close()
+    second = reloaded().FeedServer(port, other, waiting=b'{"waiting":true}', owner="profile-b")
+    servers.append(second)
+    assert second.start() is True
+    bearer = {"Authorization": f"Bearer {other}"}
+    assert get(second, "/v1/feed", headers=bearer).read() == b'{"waiting":true}'
+    second.publish(b'{"profile":"b"}')
+    assert get(second, "/v1/feed", headers=bearer).read() == b'{"profile":"b"}'
 
 
 # ----------------------------------------------------------------------------- the gateway
@@ -375,14 +400,14 @@ def test_start_resolves_no_name(
         raise AssertionError("a name lookup")
 
     monkeypatch.setattr(socket, "getfqdn", refuse)
-    started = feed_server.FeedServer(0, KEY, waiting=b"{}")
+    started = feed_server.FeedServer(0, KEY, waiting=b"{}", owner=OWNER)
     servers.append(started)
     assert started.start() is True
 
 
 def test_close_stops_its_thread_and_can_be_called_twice(servers: list[feed_server.FeedServer]):
     before = set(threading.enumerate())
-    started = feed_server.FeedServer(0, KEY, waiting=b"{}")
+    started = feed_server.FeedServer(0, KEY, waiting=b"{}", owner=OWNER)
     servers.append(started)
     assert started.start() is True and started.bound_port is not None
     threads = [t for t in threading.enumerate() if t not in before]
@@ -390,4 +415,4 @@ def test_close_stops_its_thread_and_can_be_called_twice(servers: list[feed_serve
     started.close()
     started.close()
     assert not threads[0].is_alive() and started.bound_port is None
-    feed_server.FeedServer(0, KEY, waiting=b"{}").close()  # never started
+    feed_server.FeedServer(0, KEY, waiting=b"{}", owner=OWNER).close()  # never started

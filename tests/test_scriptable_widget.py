@@ -13,14 +13,19 @@ and share; when the rows outnumber the room, the loudest (level, then share, the
 in the document's order, so a warning is never the one left out, and ``+N more`` for the rest;
 the small widget's one row the loudest; a bar per window with a number, its fill the share
 of the track, in the theme's bar colours (a gradient in ``neon``) or warn and crit by level; the
-Hermes and cron lines; the moment of the data; a refresh in five minutes; the key in the
-request's header and the Keychain only, never drawn and never cached; the cache holds the last
-good document, and a failed request draws it with ``⚠ stale``, the reason class and the moment it
-came; data older than two of its periods (``collected_at`` against the phone's clock, which the
-stub fixes per run) is ``⚠ stale`` with its mark muted, never green, and a document with no
-moment is never old; without a cache ``⚠ No data`` and the reason class, never the URL; no key
-over plain ``http``, and no redirect followed (the stub models ``Request.onRedirect`` as the
-docs say); in the app a missing key, or a 404, is asked for and kept in the Keychain.
+Hermes and cron lines; the moment of the data; a refresh in five minutes, or sooner at the first
+moment the data is older than two periods (Codex C3: staleness is drawn at a run, so the next
+run is asked for then); the key in the request's header and the Keychain only, never drawn and
+never cached; the cache holds the last good document, and a failed request draws it with
+``⚠ stale``, the reason class and the moment it came; data older than two of its periods
+(``collected_at`` against the phone's clock, which the stub fixes per run) is ``⚠ stale`` with
+its mark muted, never green, and a document with no moment is never old; without a cache
+``⚠ No data`` and the reason class, never the URL; no key over plain ``http``, and no redirect
+followed (the stub models ``Request.onRedirect`` as the docs say); in the app a missing key, or a
+404, is asked for and kept in the Keychain. Codex C1: the key and the cache are an address's own,
+named by a digest of its origin and path (``digest``): two widgets of one phone, sharing its
+Keychain and its Library (the stub's ``steps``), never send one address's key to the other nor
+draw the other's document.
 
 ``widgets/demo-feed.json`` is the document of demo state 14 in ``neon``; the test never writes
 into the tree: ``python tests/test_scriptable_widget.py --write-demo`` writes the file again.
@@ -61,8 +66,12 @@ URL = "https://feed.example/dashboard-feed"
 PLAIN_URL = URL.replace("https:", "http:")
 KEY = "5f1c" * 16
 NEW_KEY = "a9e0" * 16
-KEY_NAME = "hermes-dashboard-feed-key"
-CACHE_NAME = "hermes-dashboard-feed.json"
+# A second feed on the same phone (Codex C1): another address, another key.
+URL_B = "https://other.example/dashboard-feed"
+KEY_B = "b7d2" * 16
+# The names of an address's Keychain entry and cache file, before its digest.
+KEY_PREFIX = "hermes-dashboard-feed-key"
+CACHE_PREFIX = "hermes-dashboard-feed"
 FAMILIES = ("small", "medium", "large")
 # What the script gives each size: lines of "Needs attention", rows of limits (the last row of a
 # cut list says how many more; the small one shows its first row only).
@@ -87,6 +96,32 @@ CRON_WORDS = {
     "ticks_failing": "ticks failing",
 }
 OFFLINE = {"offline": True}
+# FNV-1a, 32 bits: the digest of an address's name (``digest``).
+FNV_OFFSET, FNV_PRIME = 0x811C9DC5, 0x01000193
+
+
+def digest(url: str) -> str:
+    """The name the script gives an address (Codex C1), written apart from the script's so a
+    change of it shows here: FNV-1a (32 bits) over the UTF-16 code units of the address's origin
+    (scheme and host lower-cased) and path, without the query or the fragment, as 8 hex digits."""
+    bare = re.split(r"[?#]", url, maxsplit=1)[0]
+    at = bare.find("/", bare.find("//") + 2)
+    address = bare.lower() if at < 0 else bare[:at].lower() + bare[at:]
+    raw = address.encode("utf-16-le")
+    value = FNV_OFFSET
+    for i in range(0, len(raw), 2):
+        value = ((value ^ int.from_bytes(raw[i : i + 2], "little")) * FNV_PRIME) & 0xFFFFFFFF
+    return f"{value:08x}"
+
+
+def key_name(url: str) -> str:
+    """The Keychain entry of an address's key."""
+    return f"{KEY_PREFIX}-{digest(url)}"
+
+
+def cache_name(url: str) -> str:
+    """The file, in the app's Library, of an address's last good document."""
+    return f"{CACHE_PREFIX}-{digest(url)}.json"
 
 
 def _node_version() -> str:
@@ -184,7 +219,7 @@ def phone(name: str, family: str | None, *answers: dict[str, Any], **more: Any) 
         "name": name,
         "family": family,
         "widget_parameter": URL,
-        "keychain": {KEY_NAME: KEY},
+        "keychain": {key_name(URL): KEY},
         "now": SOME_DAY,
     }
     return {**run, "answers": list(answers), **more}
@@ -266,6 +301,8 @@ APP_RUNS = [
         keychain={},
         alert_answers=[{"action": -1, "fields": [NEW_KEY]}],
     ),
+    # No FEED_URL: a run in the app has no address to keep a key for.
+    phone("app/no-url", None, keychain={}),
 ]
 
 
@@ -301,6 +338,7 @@ def reports(
     (folder / "not-json.txt").write_text("<html>502 Bad Gateway</html>", encoding="utf-8")
     (folder / LONG_FILE).write_text(json.dumps(long_document()), encoding="utf-8")
     runs = [run for run, _ in NO_DATA_RUNS] + APP_RUNS + _cached_runs() + _old_runs()
+    runs += [_two_widgets_run(), _query_and_case_run(), _long_fresh_run()]
     for family in FAMILIES:
         for name, doc in docs.items():
             runs.append(phone(f"fresh/{family}/{name}", family, ok(name), now=clock(doc)))
@@ -352,6 +390,56 @@ def _old_runs() -> list[dict[str, Any]]:
     return runs
 
 
+# Codex C1 on one phone (one Keychain, one Library): widget A's feed answers; widget B's address
+# has no key of its own; in the app B is given another key, which its feed refuses twice (404);
+# B refused and offline; A again, with its own key; B's own document; both offline.
+WIDGET_A = {"family": "medium", "widget_parameter": URL}
+WIDGET_B = {"family": "medium", "widget_parameter": URL_B}
+APP_B = {"family": None, "feed_url": URL_B}
+B_FILE = f"five-{DEMO_THEME}.json"
+TWO_WIDGETS: list[tuple[dict[str, Any], list[dict[str, Any]]]] = [
+    (WIDGET_A, [ok(DEMO_FILE)]),
+    (WIDGET_B, []),
+    (APP_B, [{"status": 404}, {"status": 404}]),
+    (WIDGET_B, [{"status": 404}]),
+    (WIDGET_B, [OFFLINE]),
+    (WIDGET_A, [ok(DEMO_FILE)]),
+    (WIDGET_B, [ok(B_FILE)]),
+    (WIDGET_A, [OFFLINE]),
+    (WIDGET_B, [OFFLINE]),
+]
+# The address of ``URL`` written with a query, a fragment and the host in capitals.
+URL_DRESSED = "https://FEED.example/dashboard-feed?v=2#top"
+
+
+def _two_widgets_run() -> dict[str, Any]:
+    answers = [answer for _, planned in TWO_WIDGETS for answer in planned]
+    return phone(
+        "address/two-widgets",
+        "medium",
+        *answers,
+        steps=[step for step, _ in TWO_WIDGETS],
+        alert_answers=[{"action": 0, "fields": [KEY_B]}] * 2,
+        minutes_between=1,
+        now=clock(demo_document()),
+    )
+
+
+def _query_and_case_run() -> dict[str, Any]:
+    return phone(
+        "address/query-and-case",
+        "medium",
+        ok(DEMO_FILE),
+        widget_parameter=URL_DRESSED,
+        now=clock(demo_document()),
+    )
+
+
+def _long_fresh_run() -> dict[str, Any]:
+    """A minute after the data at the production period: old in 59 minutes."""
+    return phone("refresh/long", "medium", ok(LONG_FILE), now=clock(long_document()))
+
+
 def last(report: dict[str, Any]) -> dict[str, Any]:
     invocation: dict[str, Any] = report["invocations"][-1]
     return invocation
@@ -364,7 +452,19 @@ def header(doc: dict[str, Any], old: bool = False) -> str:
 
 
 def sent(report: dict[str, Any]) -> list[tuple[str, dict[str, str]]]:
+    """The requests of a run, or of one invocation of it: the URL and the headers."""
     return [(request["url"], request["headers"]) for request in report["requests"]]
+
+
+def refresh_after(doc: dict[str, Any] | None, started_ms: int) -> int:
+    """Codex C3: the moment the script asks iOS for its next run: five minutes on, or the first
+    millisecond the document is older than two periods when that is sooner and still ahead."""
+    soon = started_ms + REFRESH_MS
+    if doc is None or doc["collected_at"] is None:
+        return soon
+    at = int(datetime.fromisoformat(doc["collected_at"]).timestamp() * 1000)
+    old = at + 2 * doc["period_seconds"] * 1000 + 1
+    return old if started_ms < old < soon else soon
 
 
 def bearer(key: str) -> dict[str, str]:
@@ -556,9 +656,9 @@ def drawn_problems(
     want = [(int(datetime.fromisoformat(at).timestamp() * 1000), "relative")] if at else []
     if dates != want:
         problems.append(f"dates {dates}, want {want}")
-    refresh = (widget["refresh_after_ms"] or 0) - run["started_ms"]
-    if not REFRESH_MS <= refresh <= REFRESH_MS + 10_000:
-        problems.append(f"refresh after {refresh} ms")
+    want_refresh = refresh_after(doc, run["started_ms"])
+    if widget["refresh_after_ms"] != want_refresh:
+        problems.append(f"refresh at {widget['refresh_after_ms']}, want {want_refresh}")
     problems += [
         f"secret drawn in {text!r}" for text in texts if KEY in text or "feed.example" in text
     ]
@@ -584,12 +684,14 @@ def stale_problems(
 
 
 def cache_problems(doc: dict[str, Any], report: dict[str, Any]) -> list[str]:
-    """The cache: one file of the app's own, the document and nothing more."""
+    """The cache: one file of the app's own, named by the address, holding the address's
+    digest and the document and nothing more."""
     files = report["files"]
-    if len(files) != 1 or not next(iter(files)).endswith(f"/{CACHE_NAME}"):
+    if len(files) != 1 or not next(iter(files)).endswith(f"/{cache_name(URL)}"):
         return [f"files {list(files)}"]
     content = next(iter(files.values()))
-    problems = [] if json.loads(content) == doc else ["the cache is not the document"]
+    want = {"address": digest(URL), "doc": doc}
+    problems = [] if json.loads(content) == want else ["the cache is not the address's document"]
     if KEY in content or "feed.example" in content:
         problems.append("the key or the URL in the cache")
     return problems
@@ -785,7 +887,7 @@ def test_in_the_app_a_missing_key_is_asked_for_and_kept(reports: dict[str, Any])
     drawn = last(report)
     assert report["errors"] == []
     assert [[field["secure"] for field in alert["fields"]] for alert in drawn["alerts"]] == [[True]]
-    assert report["keychain_sets"] == [[KEY_NAME, NEW_KEY]]
+    assert report["keychain_sets"] == [[key_name(URL), NEW_KEY]]
     assert sent(report) == [(URL, bearer(NEW_KEY))]
     assert drawn["presented"] == ["presentMedium"] and drawn["set_widget"] == 0
     assert header(demo_document()) in drawn["texts"]
@@ -797,7 +899,7 @@ def test_in_the_app_a_404_asks_for_the_key_again(reports: dict[str, Any]) -> Non
     drawn = last(report)
     assert report["errors"] == []
     assert len(drawn["alerts"]) == 1
-    assert report["keychain_sets"] == [[KEY_NAME, NEW_KEY]]
+    assert report["keychain_sets"] == [[key_name(URL), NEW_KEY]]
     assert sent(report) == [(URL, bearer(KEY)), (URL, bearer(NEW_KEY))]
     assert drawn["presented"] == ["presentMedium"]
     assert header(demo_document()) in drawn["texts"]
@@ -811,6 +913,95 @@ def test_in_the_app_a_cancelled_key_is_not_kept(reports: dict[str, Any]) -> None
     assert report["requests"] == []
     assert drawn["texts"] == ["⚠ No data", "no key"]
     assert drawn["presented"] == ["presentMedium"]
+
+
+def test_in_the_app_without_an_address_no_key_is_asked_for(reports: dict[str, Any]) -> None:
+    """A key is an address's own (Codex C1): a run in the app without ``FEED_URL`` has none to
+    keep a key for, so it asks for nothing and says ``no feed URL``."""
+    report = reports["app/no-url"]
+    drawn = last(report)
+    assert report["errors"] == [] and report["requests"] == []
+    assert drawn["alerts"] == [] and report["keychain_sets"] == []
+    assert drawn["texts"] == ["⚠ No data", "no feed URL"]
+    assert drawn["presented"] == ["presentMedium"]
+
+
+def names_in(texts: list[str], doc: dict[str, Any]) -> list[str]:
+    """The names of ``doc``'s rows among the drawn ``texts``: whose document a widget drew."""
+    names = {row.name for row in rows(doc)}
+    return [text for text in texts if text in names]
+
+
+def test_each_address_has_its_own_key_and_cache(
+    reports: dict[str, Any], docs: dict[str, dict[str, Any]]
+) -> None:
+    """Codex C1: two widgets of one phone, one Keychain and one Library. B's address without a
+    key of its own sends nothing (never A's key) and says ``no key``; given another key in the
+    app, refused (404) and offline, it never draws A's document; A's key, kept before B's,
+    still opens A; each draws its own cache when offline."""
+    report = reports["address/two-widgets"]
+    a_doc, b_doc = docs[DEMO_FILE], docs[B_FILE]
+    assert report["errors"] == []
+    assert not set(names_in([row.name for row in rows(a_doc)], b_doc))
+    runs = report["invocations"]
+
+    def drew(index: int, doc: dict[str, Any]) -> bool:
+        return bool(names_in(runs[index]["texts"], doc))
+
+    assert sent(runs[0]) == [(URL, bearer(KEY))] and drew(0, a_doc)
+    assert runs[1]["requests"] == [] and runs[1]["texts"] == ["⚠ No data", "no key"]
+    assert len(runs[2]["alerts"]) == 2 and sent(runs[2]) == [(URL_B, bearer(KEY_B))] * 2
+    assert runs[2]["keychain_sets"] == [[key_name(URL_B), KEY_B]] * 2
+    assert runs[2]["texts"] == ["⚠ No data", "HTTP 404"]
+    assert sent(runs[3]) == [(URL_B, bearer(KEY_B))]
+    assert runs[3]["texts"] == ["⚠ No data", "HTTP 404"]
+    assert sent(runs[4]) == [(URL_B, bearer(KEY_B))]
+    assert runs[4]["texts"] == ["⚠ No data", "offline"]
+    assert sent(runs[5]) == [(URL, bearer(KEY))] and drew(5, a_doc)
+    assert sent(runs[6]) == [(URL_B, bearer(KEY_B))] and drew(6, b_doc) and not drew(6, a_doc)
+    assert drew(7, a_doc) and not drew(7, b_doc) and STALE in runs[7]["texts"]
+    assert drew(8, b_doc) and not drew(8, a_doc) and STALE in runs[8]["texts"]
+    assert not [url for url, headers in sent(report) if url == URL_B and headers == bearer(KEY)]
+    assert report["keychain_sets"] == [[key_name(URL_B), KEY_B]] * 2
+    caches = {path.rsplit("/", 1)[1]: json.loads(text) for path, text in report["files"].items()}
+    assert caches == {
+        cache_name(URL): {"address": digest(URL), "doc": a_doc},
+        cache_name(URL_B): {"address": digest(URL_B), "doc": b_doc},
+    }
+
+
+def test_the_query_and_the_host_s_case_name_the_same_address(reports: dict[str, Any]) -> None:
+    """The name is of the origin and the path: the key kept for ``URL`` opens it written with a
+    query, a fragment and the host in capitals, and the cache is the same file; another path or
+    host is another address."""
+    report = reports["address/query-and-case"]
+    assert report["errors"] == []
+    assert sent(report) == [(URL_DRESSED, bearer(KEY))]
+    assert [path.rsplit("/", 1)[1] for path in report["files"]] == [cache_name(URL)]
+    assert digest(URL_DRESSED) == digest(URL)
+    assert len({digest(URL), digest(URL_B), digest(f"{URL}/x")}) == 3
+
+
+def test_the_next_run_is_asked_for_when_the_data_turns_old_if_that_is_sooner(
+    reports: dict[str, Any],
+) -> None:
+    """Codex C3: ``⚠ stale`` and the muted mark are drawn at a run, and iOS runs the script when
+    it decides. So the script asks for the next run five minutes on, or at the first millisecond
+    the data is older than two periods when that is sooner: a minute after data of period 60 s,
+    in 60 s and 1 ms; at two periods to the second, in 1 ms. Data of period 1800 s, data already
+    old, a document with no moment and no document at all: in five minutes."""
+
+    def asked(name: str) -> int:
+        run = last(reports[name])
+        refresh: int = run["widget"]["refresh_after_ms"] - run["started_ms"]
+        return refresh
+
+    assert asked(f"fresh/medium/{DEMO_FILE}") == 60_001
+    assert asked("old/medium/60/at") == 1
+    assert asked("refresh/long") == REFRESH_MS
+    assert asked("old/medium/60/past") == REFRESH_MS
+    assert asked("old/waiting") == REFRESH_MS
+    assert asked("no-data/no-key") == REFRESH_MS
 
 
 BAD_SCRIPT = """
