@@ -1,5 +1,5 @@
 name: telegram_dashboard_probe
-version: 1.1.2
+version: 1.1.3
 requires_hermes: ">=0.22.2"
 description: >-
   Read-only Hermes dashboard as one pinned Telegram message edited in place on every tick by a
@@ -12,5 +12,6 @@ description: >-
   profile lies on, the Hermes version against the latest upstream release with a new release
   marked for a day, up to five events on one phone screen, the reasons and stamps in a
   collapsed details block. HTML when the adapter takes it, else plain text; a tick that cannot
-  build the screen still edits the message.
+  build the screen still edits the message. Optional and off unless configured: the main screen
+  as a keyed JSON feed for phone widgets, served on 127.0.0.1 only.
 author: Ilya Balobanov

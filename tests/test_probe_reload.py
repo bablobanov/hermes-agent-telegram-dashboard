@@ -13,7 +13,8 @@ engine's own ``get_plugin_manager()`` (no patch), ``spawn_task``, ``PluginState`
 two triggers: ``discover_plugins(True)`` and the ``reload-plugins`` verb, each on a worker thread as
 the engine runs them. Replaced: the PTB ``Bot`` (a mock). conftest refuses any connect or lookup off
 loopback, and the plugin copies leave the package beside them out, so the plugin takes the package
-the tests stub (no release check reaches GitHub).
+the tests stub (no release check reaches GitHub). With the feed on, its server on a loopback
+port, asked over loopback.
 
 Needs the engine importable; otherwise the module is skipped.
 """
@@ -21,10 +22,13 @@ Needs the engine importable; otherwise the module is skipped.
 from __future__ import annotations
 
 import asyncio
+import http.client
 import json
 import os
 import shutil
+import socket
 import sys
+import threading
 import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
@@ -50,12 +54,16 @@ from hermes_cli.plugins import (
 )
 from plugins.platforms.telegram.adapter import TelegramAdapter
 
+from telegram_dashboard import feed_server
+
 PLUGIN = "telegram_dashboard_probe"
 PLUGIN_DIR = Path(__file__).resolve().parents[1] / "plugin" / PLUGIN
 TASK_NAME = "telegram_dashboard_probe:tick"
 LIVE_MODULE = "_telegram_dashboard_probe_live"
 CHAT = "-1001000000001"  # fixture value, not a real chat
 SETTLE = 10.0  # a send waits for the engine's per-chat slot (1 s); HTML edits do not
+FEED_KEY_ENV = "HERMES_DASHBOARD_FEED_KEY"
+FEED_KEY = "k" * 64
 
 
 @dataclass(frozen=True)
@@ -73,16 +81,25 @@ class Homes:
         return self.root / "profiles" / "beta"
 
 
-def _configure(home: Path, *, enabled: bool, disabled: bool = False) -> None:
+def _configure(
+    home: Path, *, enabled: bool, disabled: bool = False, feed_port: int | None = None
+) -> None:
     """The plugin's config entry, written as an operator writes it. Not enabled: absent from
     ``plugins.enabled``; disabled: listed in ``plugins.disabled`` too, as ``hermes plugins
-    disable`` leaves it."""
+    disable`` leaves it. ``feed_port``: the feed on that port, its key in the variable the
+    README's block names."""
     allowed = f"\n    - {PLUGIN}" if enabled else " []"
     denied = f"  disabled:\n    - {PLUGIN}\n" if disabled else ""
+    feed = (
+        f"        feed:\n          port: {feed_port}\n          key_env: {FEED_KEY_ENV}\n"
+        if feed_port is not None
+        else ""
+    )
     (home / "config.yaml").write_text(
         f"plugins:\n  enabled:{allowed}\n{denied}  entries:\n    {PLUGIN}:\n"
         f"      settings:\n        chat_id: '{CHAT}'\n        period_seconds: 0.03\n"
-        "        limits_enabled: 'false'\n        context_files: 'false'\n        memory: 'false'\n",
+        "        limits_enabled: 'false'\n        context_files: 'false'\n        memory: 'false'\n"
+        f"{feed}",
         encoding="utf-8",
     )
 
@@ -100,6 +117,7 @@ def _install(home: Path, *, enabled: bool) -> None:
 
 def _fresh_engine() -> None:
     sys.modules.pop(LIVE_MODULE, None)
+    sys.modules.pop(feed_server.HOLDER_MODULE, None)
     _reset_plugin_managers_for_tests()
 
 
@@ -459,5 +477,93 @@ def test_the_earlier_registration_s_factory_is_ignored_after_the_takeover(homes:
 
         assert first.task is cancelled and _loops() == [second.task]
         assert sys.modules[LIVE_MODULE].profiles[second.key]["owner"]() is second
+
+    asyncio.run(scenario())
+
+
+# ------------------------------------------------------------------ the feed across a reload (R5)
+
+
+def _free_port() -> int:
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port: int = probe.getsockname()[1]
+    return port
+
+
+def _get(port: int) -> tuple[int, bytes]:
+    """The feed asked with the key: the status and the body."""
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    try:
+        headers = {"Authorization": f"Bearer {FEED_KEY}"}
+        connection.request("GET", feed_server.FEED_PATH, headers=headers)
+        with connection.getresponse() as response:
+            return response.status, response.read()
+    finally:
+        connection.close()
+
+
+def _published(port: int) -> bytes | None:
+    """The body last published for ``port``; the holder keeps it with its owner, the profile."""
+    bodies = getattr(sys.modules.get(feed_server.HOLDER_MODULE), "bodies", None)
+    kept = bodies.get(port) if isinstance(bodies, dict) else None
+    body = kept[1] if isinstance(kept, tuple) and len(kept) == 2 else None
+    return body if isinstance(body, bytes) else None
+
+
+async def _settled_body(port: int) -> bytes:
+    """The body published for ``port`` once the ticks publish no more (the adapter is gone):
+    the same twice, half a second apart."""
+    before = _published(port)
+    deadline = time.monotonic() + SETTLE
+    while time.monotonic() < deadline:
+        await asyncio.sleep(0.5)
+        now = _published(port)
+        if now is not None and now == before:
+            return now
+        before = now
+    raise AssertionError("the feed's body kept changing with the adapter disconnected")
+
+
+def _feed_threads() -> list[threading.Thread]:
+    return [thread for thread in threading.enumerate() if thread.name == feed_server.THREAD_NAME]
+
+
+@pytest.mark.parametrize("trigger", ["force-discover", "reload-verb"])
+def test_a_reload_with_the_feed_on_rebinds_one_server_that_serves_the_last_body_at_once(
+    homes: Homes, monkeypatch: pytest.MonkeyPatch, trigger: str
+) -> None:
+    """Ruling R5 against the real engine, the feed on (a port, ``key_env`` and the key): the
+    first registration's wire starts the server and its ticks publish the screen's document;
+    the unload closes that server, and the second registration, which takes the loop over,
+    binds the same port again. One server after the reload, and its first answer is the last
+    document the first registration published, before any tick of its own could publish (the
+    adapter is disconnected, so no tick composes)."""
+    port = _free_port()
+    _configure(homes.root, enabled=True, feed_port=port)
+    monkeypatch.setenv(FEED_KEY_ENV, FEED_KEY)
+
+    async def scenario() -> None:
+        runner = Runner(homes)
+        default = _start_default(runner)
+        first = _runtime(default.manager)
+        assert first is not None and first.feed is not None
+        _connect(runner, default)
+        assert await _settle(lambda: _published(port) is not None), "no document published"
+        default.adapter._mark_disconnected()
+        last = await _settled_body(port)
+        assert json.loads(last)["collected_at"] is not None  # a screen's document
+        assert await asyncio.to_thread(_get, port) == (200, last)
+
+        await _reload(trigger, runner)
+        second = _runtime(default.manager)
+        assert second is not None and second is not first
+        try:
+            assert await _settle(lambda: second.feed is not None), "no server after the reload"
+            assert first.feed is None
+            assert await asyncio.to_thread(_get, port) == (200, last)
+            assert len(_feed_threads()) == 1
+        finally:
+            second.retire()
 
     asyncio.run(scenario())

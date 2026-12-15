@@ -127,7 +127,7 @@ Confirmed 20:58                         data minute, the period, the coverage
 Period 5 min
 Profiles 1/1 · sources 8/8
 
-Dashboard 1.1.2                         the dashboard's own version, last
+Dashboard 1.1.3                         the dashboard's own version, last
 ```
 
 When something is off, 🛠 Needs attention comes between the top line and the ✓ row, and
@@ -199,11 +199,307 @@ line, no place on the ❔ line or in the coverage; when neither Claude nor Codex
 `limits` source itself is gone, so an installation without either does not stay grey (on the
 launch profile of a gateway that multiplexes profiles, where no silence is judged,
 `limits_providers` says which to leave out). The
-details close with the dashboard's own version (`Dashboard 1.1.2`), so the installed copy can be
+details close with the dashboard's own version (`Dashboard 1.1.3`), so the installed copy can be
 told from the pinned message at a glance.
 
 **Rich view:** retired in 1.1.1; the setting `rich` does nothing ("Rich view: retired in 1.1.1"
 under "The plugin").
+
+## On your phone's home screen
+
+Since 1.1.3 the main screen can also sit on a phone's home screen as a widget. The plugin serves
+it as one small JSON document, the feed, on `127.0.0.1` only; a tunnel or a reverse proxy of your
+choice carries it to the phone over HTTPS, and the widget asks for it with a key. The widget
+shows what the main screen of the message shows (the status, what needs attention, the limits,
+the Hermes version, the cron counts), never the details. The feed is off by default: without the
+setting `feed` and a key the plugin listens on no port and behaves as 1.1.2.
+
+### Turning the feed on
+
+1. In `config.yaml`, beside `chat_id`:
+
+   ```yaml
+   feed:                           # in plugins.entries.telegram_dashboard_probe.settings
+     port: 8787                    # a whole number from 1024 to 65535, on 127.0.0.1
+     theme: neon                   # telegram (the default), midnight, ember, mono or neon
+     key_env: HERMES_DASHBOARD_FEED_KEY  # the variable that holds the key
+   ```
+
+   `key_env` names the environment variable the key is read from; `HERMES_DASHBOARD_FEED_KEY`
+   is also the default, and writing it out is what keeps the key out of the agent's terminal
+   ("Secrets"). Like a `limits_sources` entry's `key_env`, it must be a variable name and never
+   a bot token's variable; anything else turns the feed off with a warning.
+2. Make a key with `openssl rand -hex 32` and put it into the gateway's environment under the
+   name `key_env` gives, `HERMES_DASHBOARD_FEED_KEY=<the 64 characters>`, for example in the
+   `.env` of `HERMES_HOME`, which Hermes loads at start. The key must have 32 characters or
+   more. Hex, because the key may travel in the address (`?key=`), where a `+` reads as a space.
+3. Restart the gateway. Once its Telegram adapter connects, the plugin logs
+   `feed: serving on loopback port 8787` at INFO: in Hermes' own log,
+   `$HERMES_HOME/logs/agent.log` (INFO and up unless `logging.level` in `config.yaml` says
+   otherwise), not in a journal that keeps WARNING and above. A check on the gateway's host that
+   sends no key, so none can leak:
+
+   ```bash
+   curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8787/v1/feed
+   ```
+
+   It prints `404` while the feed listens (a request without the key gets the empty 404) and
+   `000` when nothing listens on the port.
+
+Each problem turns the feed off with a WARNING in the journal and leaves the message as it was:
+no key, or one shorter than 32 characters (`feed: set HERMES_DASHBOARD_FEED_KEY (32+ characters)
+to serve the feed`, with the variable `key_env` names), a `feed` that is not a mapping, a port
+that is not a whole number from 1024 to 65535, a `key_env` that is not a variable name or names
+a bot token's variable (`probe: feed key_env is not a variable name; the feed is off`), a port
+another program holds (`feed: port 8787 not bound: EADDRINUSE`). An unknown theme is
+`telegram`, with a warning.
+
+How the plugin answers:
+
+- `GET /v1/feed` with the key, given once, as `Authorization: Bearer <key>` or as `?key=<key>`,
+  gets `200` and the document, with `Cache-Control: no-store`. Every other request gets the same
+  empty `404`: another path or method, no key, a wrong one, two keys in the same place or two that
+  differ, a request line over 2,048 bytes (the right key once in the header and once in the query
+  counts as given once). The key is compared in constant time
+- no request is logged, a refused one included: a request line can carry the key
+- the server starts where the tick loop starts, inside the gateway, never in `register()`: a
+  `hermes` command in a terminal loads plugins too and binds nothing. A reconnect keeps the
+  server; a reload of plugins closes it, and the new registration binds the port again and serves
+  its profile's last document at once. A port that another profile served before says
+  `No data yet` until this profile's first tick, whatever key opened it: a document is kept with
+  the profile that published it. After a reload with a new `theme`, that last document, in the old
+  theme, is served until the next tick, up to one period. Each connection gets its own thread
+  and carries one request, closed after the answer
+- the document is rebuilt on every tick from the snapshot that tick's screen was built from.
+  Before the first tick it says `No data yet`; a tick that cannot build the screen gives
+  `Dashboard data unavailable` with the notice's reason. A failure in the feed's own code is
+  logged, leaves the message alone and gives `Dashboard data unavailable` with
+  `feed not built: <the exception's class>`; when even that cannot be built, the last document
+  stays
+- on a gateway that serves several profiles, each profile whose settings have `feed` serves its
+  own screen and needs a port of its own. The key is read from the gateway process's
+  environment (the launch profile's `.env`), not from a profile's own, so one key opens every
+  profile's feed
+
+A widget tells freshness by `collected_at`, as the message does by its top line: the server
+serves the last document it was given, so a loop that stopped leaves an old `collected_at`, never
+a new one. The document advances only while the gateway's Telegram adapter is connected: a tick
+that waits for the adapter builds no screen, and the server keeps answering `200` with the last
+document. The Scriptable widget shows the age of the data and, at each of its runs, marks the
+document `⚠ stale`, its mark muted, once `collected_at` is older than two periods
+(`period_seconds`); the KWGT recipe shows the absolute `updated` stamp of the top line in `text`.
+
+### What the document holds
+
+`widgets/demo-feed.json` in the repository is a whole document: demo state 14 in `neon`, written by
+`python tests/test_scriptable_widget.py --write-demo`. Contract 1:
+
+| key | value |
+|---|---|
+| `contract` | `1`; a widget refuses another number |
+| `dashboard` | the plugin's version |
+| `collected_at` | when the data was read, ISO 8601 with its offset; `null` before the first collection, or when the screen could not be built |
+| `period_seconds` | the tick's period |
+| `status`, `mark`, `headline` | `normal`, `warning`, `critical` or `unknown`; its mark (🟢 🟡 🔴 ⚪); the words of the top line (`Healthy`) |
+| `attention` | up to three lines of "Needs attention", as the screen words them |
+| `limits` | an entry per provider that has a line on the screen: `provider`, and either `windows` (`label`, `scope` the model a limit is for or `null` for the account's own, `used_percent` to a whole percent or `null`, `resets_at` in UTC, `level` 0, 1 from 90% or the provider's warning, 2 at 100% or the provider's critical, `note` the provider's words for a window without a number) with `state` `null`, or `state`, the screen's words for it (`login expired`), with no windows. Never a made-up zero |
+| `hermes` | `running`, `latest` and `behind`, or `null` |
+| `cron` | `state`, `active`, `paused` and `failing` (a count), or `null` |
+| `theme` | `name`, and `colors`: every token of the palette as `#rrggbb` (`bg`, `card`, `line`, `ink`, `mut`, `acc`, `on`, `warn`, `crit`, `trk`, `alw`, `alc`, `bar`, `val`, `bar2`); `colors` is `null` for `telegram`, which has no colours of its own |
+| `text` | the main screen as plain text, without the cron list and the details, at most 1,500 characters |
+
+The document says no more than the main screen: the ages, counts, reasons and stamps of the
+details are not in it, nor are the message's banners (a stale or a lost message is about the
+message, not the feed). The tests hold the document of every demo state, in every theme, to
+4,096 bytes or less.
+
+### Reaching it from the phone
+
+The phone needs an HTTPS address that leads to `/v1/feed` on `127.0.0.1:<port>` of the gateway's
+host. Every request carries the key, so never plain `http`. Four ways, each with the vendor's
+own documentation; `8787` stands for your port, `dashboard.example.com` for your domain.
+
+**Tailscale Funnel**: public, no domain of your own, a stable HTTPS address on `ts.net`
+([Funnel](https://tailscale.com/kb/1223/funnel),
+[`tailscale funnel`](https://tailscale.com/kb/1311/tailscale-funnel)).
+
+```bash
+tailscale funnel --bg --set-path=/v1/feed http://127.0.0.1:8787/v1/feed
+```
+
+The address is `https://<machine>.<tailnet-name>.ts.net/v1/feed`, and Funnel forwards that path
+only. The first run asks you to approve Funnel for the tailnet (it needs MagicDNS, HTTPS
+certificates and the `funnel` node attribute), and public DNS can take up to 10 minutes. Off:
+`tailscale funnel --https=443 --set-path=/v1/feed off`. On Linux, Tailscale's docs run the
+`tailscale funnel` and `tailscale serve` commands with `sudo`. An older `tailscaled` may forward
+the mount point with a trailing slash (`/v1/feed/`), which the plugin answers with its 404: if
+the phone gets a 404 through Funnel or `tailscale serve` with the right key while the feed
+listens on the host (step 3 of "Turning the feed on"), update Tailscale.
+
+**Cloudflare Tunnel.** A quick tunnel to try, with no account and no domain
+([Quick Tunnels](https://developers.cloudflare.com/tunnel/get-started/quick-tunnels/)):
+
+```bash
+cloudflared tunnel --url http://127.0.0.1:8787
+```
+
+It prints a `trycloudflare.com` address, which changes every time the tunnel starts, and forwards
+every path (the plugin answers all but `/v1/feed` with its empty 404). Cloudflare offers quick
+tunnels for testing, with no uptime guarantee. To keep one, a named tunnel on a domain whose DNS
+is on Cloudflare
+([create a tunnel](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/do-more-with-tunnels/local-management/create-local-tunnel/),
+[its configuration file](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/do-more-with-tunnels/local-management/configuration-file/)):
+
+```bash
+cloudflared tunnel login
+cloudflared tunnel create hermes-feed
+```
+
+then `config.yml` in the `.cloudflared` directory, with the tunnel's UUID and the path of its
+credentials file as the output of `create` names them:
+
+```yaml
+tunnel: <Tunnel-UUID>
+credentials-file: /root/.cloudflared/<Tunnel-UUID>.json
+ingress:
+  - hostname: dashboard.example.com
+    path: ^/v1/feed$
+    service: http://127.0.0.1:8787
+  - service: http_status:404
+```
+
+```bash
+cloudflared tunnel route dns hermes-feed dashboard.example.com
+cloudflared tunnel ingress validate
+cloudflared tunnel run hermes-feed
+```
+
+`path` is a regular expression; the last rule, which a configuration with ingress rules must
+end with, answers every other request with a 404 before it reaches the plugin. To keep the
+tunnel up after a
+reboot, [run it as a service](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/do-more-with-tunnels/local-management/as-a-service/).
+A Cloudflare tunnel, quick or named, ends TLS at Cloudflare's edge, so Cloudflare sees the key
+and the document; Funnel ends it on your own machine, and its relay cannot decrypt the traffic.
+
+**`tailscale serve`**: nothing public; the phone reaches the feed while the Tailscale app on it is
+connected to your tailnet ([`tailscale serve`](https://tailscale.com/kb/1242/tailscale-serve)).
+
+```bash
+tailscale serve --bg --set-path=/v1/feed http://127.0.0.1:8787/v1/feed
+```
+
+The same `ts.net` address as Funnel, for the tailnet only (with `sudo` on Linux, as above). Off:
+`tailscale serve --https=443 --set-path=/v1/feed off`.
+
+**nginx or Caddy** for a domain of your own, with its certificate. nginx, in the `server` block of
+the HTTPS site ([`location`](https://nginx.org/en/docs/http/ngx_http_core_module.html#location),
+[`access_log`](https://nginx.org/en/docs/http/ngx_http_log_module.html#access_log),
+[`proxy_pass`](https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_pass)):
+
+```nginx
+location = /v1/feed {
+    access_log off;
+    proxy_pass http://127.0.0.1:8787;
+}
+```
+
+`access_log off` because the key may be in the address, which the default log format writes in
+full. Caddy ([`handle`](https://caddyserver.com/docs/caddyfile/directives/handle),
+[automatic HTTPS](https://caddyserver.com/docs/automatic-https)):
+
+```caddy
+dashboard.example.com {
+	handle /v1/feed {
+		reverse_proxy 127.0.0.1:8787
+	}
+	handle {
+		respond 404
+	}
+}
+```
+
+Caddy keeps no access log unless the site has a `log` directive
+([`log_append`](https://caddyserver.com/docs/caddyfile/directives/log_append)); if yours has one,
+add [`log_skip /v1/feed`](https://caddyserver.com/docs/caddyfile/directives/log_skip). An error log
+may still quote a request line: the header form (Scriptable below) keeps the key out of every
+address.
+
+### Android (KWGT, free)
+
+[KWGT](https://docs.kustom.rocks/) builds a widget from formulas, and its function
+[`wg`](https://docs.kustom.rocks/docs/reference/functions/wg/) reads one JSON path from an address.
+Its documentation shows no way to add a header, so the key goes into the address. One Text item,
+and a Shape for the background:
+
+1. Add a KWGT widget to the home screen, open it in the editor, and in the root's Globals add a
+   text global `feed` holding the address,
+   `https://dashboard.example.com/v1/feed?key=<your-key>`
+   ([globals](https://docs.kustom.rocks/docs/reference/globals/),
+   [`gv`](https://docs.kustom.rocks/docs/reference/functions/gv/))
+2. Add a Text item with the text `$wg(gv(feed), json, ".text")$`, which is
+   `$wg("https://dashboard.example.com/v1/feed?key=<your-key>", json, ".text")$` with the address
+   kept in one place
+3. Colours by formula ([a colour from a formula](https://docs.kustom.rocks/docs/recipes/shapes/change_color/)):
+   the text `$wg(gv(feed), json, ".theme.colors.ink")$`, and a rectangle Shape behind it
+   `$wg(gv(feed), json, ".theme.colors.bg")$`
+
+With the `telegram` theme `colors` is `null` and these two formulas have nothing to read: set a
+palette theme (`midnight`, `ember`, `mono` or `neon`) for this recipe, or choose the two colours
+by hand. The recipe needs nothing beyond the free app; importing a ready `.kwgt` preset made by
+someone else needs KWGT Pro. The global holds the key, so a preset you export or share carries it.
+
+KWGT refreshes only while Android lets it run: allow it to run in the background and take it out
+of battery optimization
+([widget not updating](https://docs.kustom.rocks/docs/common_issues/widget_not_udpating/)). Phones
+that stop background apps harder, Xiaomi's MIUI and HyperOS among them, may stop the refresh
+until their own limits for the app are lifted.
+
+### iPhone (Scriptable)
+
+[Scriptable](https://scriptable.app) runs
+[`widgets/scriptable/hermes-dashboard.js`](../../widgets/scriptable/hermes-dashboard.js), which
+draws the screen in the small, medium and large sizes, in the theme's colours (with `telegram`,
+the system's light or dark).
+
+1. Copy the script into Scriptable, put the address, `https://dashboard.example.com/v1/feed`, in
+   `FEED_URL` at the top of the script, and run it once in the app: it asks for the key and keeps
+   it in the iOS Keychain for that address, never in the script, its cache or the widget. It
+   sends the key as `Authorization: Bearer`, so the address carries none. The run in the app
+   shows the screen. A run in the app does not see a widget's Parameter: without `FEED_URL` it has
+   no address to keep a key for, asks for nothing and shows `⚠ No data` and `no feed URL`
+2. Add a Scriptable widget, choose the script, and put the same address in its Parameter (or
+   leave the Parameter empty: `FEED_URL` serves). The script refuses an address that is not
+   `https`
+
+The key is kept per address, and so is the cache: the Keychain entry is
+`hermes-dashboard-feed-key-` and the SHA-256 of the address's origin and path, without the query,
+as 64 hex digits (the cache file in Scriptable's Library, `hermes-dashboard-feed-<the same>.json`,
+holds that digest with the document and is read only for it). SHA-256 keeps another address from
+being made to share the name, and so the key or the cache. A widget sends a key only to the
+address it was given for and draws only its own address's last document, so two widgets on two
+feeds never mix keys or data. A widget whose address has no key yet says `⚠ No data` and
+`no key`: a new address, a quick tunnel's after the tunnel restarts among them, asks for its key
+again. Put the new address in `FEED_URL` and run the script in the app.
+
+When the feed cannot be reached, the widget draws its last good document with `⚠ stale`, why
+(`HTTP 404`, `offline`) and how long ago it came; with nothing cached it says `⚠ No data` and why
+(`HTTP 404`, `offline`, `no key`, `not https`), never the address. Data older than two periods
+(`period_seconds`) is `⚠ stale` too, with its mark muted to ⚪, even when the feed answers: the
+document stops advancing while the gateway's Telegram adapter is away. Both are checked when the
+widget refreshes: between runs it keeps what it drew, a green mark included, and only the age
+moves. The script follows no redirect, so the key never goes on to another address: an address
+that redirects shows its status (`HTTP 301`, `HTTP 302`). A 404 is a wrong key or address. To give
+the key again, put the address in `FEED_URL` at the top of the script as well and run the script
+in the app: on the 404 it asks for the key and keeps the new one for that address. Without
+`FEED_URL` a run in the app has no address and asks for nothing.
+
+The script asks for its next run 5 minutes after the last, or at the moment the data turns stale
+when that comes sooner, and iOS decides when it comes
+([`refreshAfterDate`](https://scriptable.app/docs/reference/listwidget/)): Apple puts a widget
+viewed often at 40 to 70 refreshes a day, roughly every 15 to 60 minutes
+([WidgetKit](https://developer.apple.com/documentation/widgetkit/keeping-a-widget-up-to-date)), so
+a run may come later than asked, and `⚠ stale` with it. The age on the widget is that of the
+data, and iOS keeps it current between runs.
 
 ## Freshness is a load-bearing requirement
 
@@ -231,13 +527,18 @@ records per source how it is probed and on which versions it was verified. A new
 coverage and names what is missing instead of breaking.
 
 What "verified" means here, honestly. Supported is Hermes 0.22.2 or newer (the floor below), and
-these are the three releases the CI `engine` job runs the whole suite against:
+these are the seven releases the CI `engine` job runs the whole suite against, each pinned by its
+commit:
 
 | Hermes | How |
 |---|---|
-| 0.22.2 (`v0.22.2`, `d923a5eb48`) | the production engine and the floor: the whole suite against the engine installed from its own lock (Python 3.14, the `telegram` extra) with `REQUIRE_ENGINE_TESTS=1`, so a test that skips there fails the job unless `tests/conftest.py` allows it; the plugin path against the real engine objects (`tests/test_probe_plugin.py`, `tests/test_probe_reload.py`: send, the HTML edit through `_edit_text`, an edit the engine holds back for a busy chat, a lost message, a reconnect, a forced re-discovery, served profiles, the engine's own plugin discovery), the engine's own `requires_hermes` gate put to the manifest at the job's release (the checkout is a commit with no tags, so the engine itself reports `unknown`, which passes any `requires_hermes`; the job hands the test the release from its matrix as `HERMES_ENGINE_TAG`), the version line, the key of an external source through the engine's `get_secret` (not yet on a live gateway), the rules line and the memory section against the engine's own functions (`compat_matrix.json`, the `0.22.2` entries) |
+| 0.22.2 (`v0.22.2`, `d923a5eb48`) | the floor: the whole suite against the engine installed from its own lock (Python 3.14, the `telegram` extra) with `REQUIRE_ENGINE_TESTS=1`, so a test that skips there fails the job unless `tests/conftest.py` allows it; the plugin path against the real engine objects (`tests/test_probe_plugin.py`, `tests/test_probe_reload.py`: send, the HTML edit through `_edit_text`, an edit the engine holds back for a busy chat, a lost message, a reconnect, a forced re-discovery, served profiles, the engine's own plugin discovery), the engine's own `requires_hermes` gate put to the manifest at the job's release (the checkout is a commit with no tags, so the engine itself reports `unknown`, which passes any `requires_hermes`; the job hands the test the release from its matrix as `HERMES_ENGINE_TAG`), the version line, the key of an external source through the engine's `get_secret` (not yet on a live gateway), the rules line and the memory section against the engine's own functions (`compat_matrix.json`, the `0.22.2` entries) |
 | 0.22.7 (`v0.22.7`, `b200f5bc60`) | the last 0.22 release: the same suite in the same job (the `0.22.7` entries) |
-| 0.23.0 (`v0.23.0`, `2bd378ed1b`) | the current release: the same suite in the same job (the `0.23.0` entries) |
+| 0.23.0 (`v0.23.0`, `2bd378ed1b`) | the first 0.23 release: the same suite in the same job (the `0.23.0` entries) |
+| 0.23.1 (`v0.23.1`, `3b42157858`) | the author's previous production engine: the same suite in the same job |
+| 0.23.2 (`v0.23.2`, `ae2a81ccc0`) | the author's production engine: the same suite in the same job |
+| 1.0.3 (`v1.0.3`, `0d1146454c`) | the author's next production engine: the same suite in the same job |
+| 1.0.4 (`v1.0.4`, `3158e0779a`) | the current release: the same suite in the same job |
 
 Sources that run does not reach (the usage facade, which would call the providers' APIs, the
 gateway state, the cron files, the Telegram counters, Gemini's log) keep the verification their
@@ -257,11 +558,11 @@ source (`compat_matrix.json`, rows `cron`, `cron_runs`, `telegram_traffic`); for
 | main (`6ec05205a9`, 2026-09-30) | the cron files (the heartbeat now carries the pid; the first token is read), the run history's schema and the adapter's traffic counters read in the engine source: the same fields and attributes as 0.21.3 |
 | 0.20.5 | read in the source of a desktop install: the sources degrade, the plugin API is absent (see the floor below) |
 
-Anything else is not verified. On a release after 0.23.0 the sources are probed at runtime and
+Anything else is not verified. On a release after 1.0.4 the sources are probed at runtime and
 degrade to `unsupported`; nothing here promises "works on all versions".
 
-**Delivery has a floor: Hermes 0.22.2.** It is the production engine and the oldest one the
-plugin is tested against; the manifest says `requires_hermes: ">=0.22.2"`. From 0.21.3 on the
+**Delivery has a floor: Hermes 0.22.2.** It is the oldest release the plugin is tested
+against; the manifest says `requires_hermes: ">=0.22.2"`. From 0.21.3 on the
 engine skips a plugin whose `requires_hermes` rejects the running version before it imports it
 (`Plugin '…' skipped: requires hermes >=0.22.2, running 0.21.6` in the gateway's log), so on an
 older engine nothing is delivered and the only path is the fallback cron tick with its own bot
@@ -330,6 +631,14 @@ carry the full story.
   edits one message. Slow reads run in worker threads of the gateway's default executor under a
   deadline; a thread that misses it runs on until it returns, and its source is not started
   again before that.
+- With `feed` set and a valid key (1.1.3, off by default), the feed's server: it starts where the
+  tick loop starts, never in `register()`, so a `hermes` command that loads plugins binds
+  nothing; it serves from a daemon thread (`telegram-dashboard-feed`) and one thread per
+  connection; a reconnect keeps it, an unload closes it and frees the port. The last document of
+  each port lives, with the profile that published it, in a second module object of the plugin's
+  own in `sys.modules`, `_telegram_dashboard_probe_feed`, made at the first publish, so a server
+  started after a reload of that profile serves it at once and one of another profile on the same
+  port never does ("On your phone's home screen").
 
 **What it sends over the network**
 
@@ -379,8 +688,14 @@ carry the full story.
   on `127.0.0.1`, `localhost` or `[::1]` with no credentials in it; no proxy, no redirect, an
   answer over 64 KB refused (no more is read), timeout 1 to 120 s (default 20 s), tick deadline
   25 s. Any other entry is refused at start and never asked ("External limit sources").
-- Nothing else: the plugin's own code contacts no other host, opens no port, calls no LLM and
-  reports no telemetry.
+- The feed, only with `feed` set and a key: listens on `127.0.0.1:<port>`; serves the main screen
+  only (the document under "On your phone's home screen", never the details), to a `GET` of
+  `/v1/feed` with the key; every other request gets the same empty 404; logs no request, a
+  refused one included. It answers; it contacts nothing. Reaching it from a phone takes a tunnel
+  or a reverse proxy the owner sets up.
+- Nothing else: the plugin's own code contacts no other host, calls no LLM and reports no
+  telemetry, and it opens no port unless the owner sets `feed` with a valid key; then only
+  `feed_server.py` binds, and only to `127.0.0.1`.
 
 **Secrets**
 
@@ -388,7 +703,17 @@ carry the full story.
   message it edits it keeps the bot's numeric Telegram id (`bot_id`), read off the adapter's
   private `_bot`, which holds it from getMe at the bot's start: no request, nothing secret (the
   id is the bot's public user id).
-- The only secret its own code uses is the optional key of a `limits_sources` entry
+- The feed's key, with `feed` set, in the variable its `key_env` names (`HERMES_DASHBOARD_FEED_KEY`
+  unless set): read from the gateway process's environment when the server starts (not through
+  `get_secret`), held by the server, compared in constant time with the key of a request, never
+  logged, sent or written to the record. A key shorter than 32 characters is refused, and the
+  warning names the variable and the rule, never the value. The variable is in the gateway's
+  environment, so the commands the agent runs in its terminal inherit it unless the engine
+  takes it out: on Hermes 0.23.2 and newer the engine keeps a variable that a `key_env` field of
+  `config.yaml` names out of the commands the agent runs, which is why the setting writes
+  `key_env` out (a default inside the plugin does not reach the engine, which reads the file).
+  Older engines pass it on, so there the key is visible to the agent's terminal (`printenv`).
+- The other secret its own code uses is the optional key of a `limits_sources` entry
   (`key_env`), sent as `Authorization: Bearer <key>`. It is read with
   `agent.secret_scope.get_secret`; only where that module does not exist at all (the standalone
   CLI outside the engine's interpreter, CI) is the process environment read.
@@ -443,8 +768,9 @@ carry the full story.
   never the tick.
 - Of the plugin API: `ctx.register_platform_handler`, `ctx.spawn_task`, `ctx.on_unload`,
   `ctx.get_config` and `ctx.state`.
-- Nothing in the engine is assigned, patched or replaced; the one module the plugin creates in
-  `sys.modules` by hand is its registry (above), beside what its imports load, and Hermes' own
+- Nothing in the engine is assigned, patched or replaced; the modules the plugin creates in
+  `sys.modules` by hand are its registry and, with the feed on, the feed's last documents
+  (above), beside what its imports load, and Hermes' own
   `no core override` check, the one `hermes plugins validate` runs, passes the plugin.
 
 **What it reads**
@@ -495,7 +821,8 @@ Outside `HERMES_HOME`:
   every tick.
 - Beside the engine's code: whether a `.git` directory is there ("The Hermes version line").
 - Environment variables: `HERMES_HOME`, `TERMINAL_CWD`, the `HERMES_DASHBOARD_PROBE_*`
-  fallbacks of the settings and the variable a `limits_sources` entry names in `key_env` (see
+  fallbacks of the settings, the variable a `limits_sources` entry names in `key_env` and, with
+  `feed` set, the variable its `key_env` names, `HERMES_DASHBOARD_FEED_KEY` unless set (see
   "Secrets").
 
 Of all this, the screen and the record carry names (of jobs, files, providers), numbers, times,
@@ -516,10 +843,18 @@ cut; never the text of a prompt, a context file, a notebook, a pending write or 
   facade provider that is not configured keeps its entry and its count of empty answers; one left
   out of `limits_providers` gets no new entry.
 - The gateway's journal gets the adapter's error text of a failed edit or send (WARNING; a lost
-  message at ERROR with its id), the record's path at start (INFO) and, for an unforeseen failure
-  of a tick, a collector or the render, a traceback. Since 1.1.1, at start: one WARNING when the
-  setting `rich` is true, and one with the message id when the record says 1.1.0 sent that message
-  rich ("Rich view: retired in 1.1.1").
+  message at ERROR with its id) and, for an unforeseen failure of a tick, a collector or the
+  render, a traceback. Since 1.1.1, at start: one WARNING when the setting `rich` is true, and one
+  with the message id when the record says 1.1.0 sent that message rich ("Rich view: retired in
+  1.1.1"). Since 1.1.3, with `feed` set: a WARNING when `feed` is not a mapping, for a missing or
+  short key, a bad port, a bad `key_env`, a port it cannot bind, an unknown theme, a copy of the
+  package without the feed's modules or one that does not import, a server that did not start, a
+  document still not built, and an `unavailable` that could not be published either; a traceback
+  for a failure of the feed's own code whenever its exception's class differs from the last
+  failure's, or follows a document built; at DEBUG, the class of the exception a request raised
+  inside the server. Never a request. The lines at INFO, the record's path at start and since
+  1.1.3 the port the feed serves on, go to Hermes' own log, `$HERMES_HOME/logs/agent.log`, and
+  not to a journal that keeps WARNING and above.
 - Hermes' auth code behind the limits facade may write a refreshed login back where it came
   from: Claude Code's `~/.claude/.credentials.json` (mode 0600, with a `.credentials.lock` beside
   it) and, on macOS, its Keychain item (through `security`), or Hermes' own `auth.json`, whose
@@ -753,6 +1088,8 @@ Deploying on a gateway (Hermes 0.22.2 or newer, the floor above):
    | `rich` | `HERMES_DASHBOARD_PROBE_RICH` | does nothing since 1.1.1: the rich view is retired ("Rich view: retired in 1.1.1" under "The plugin"). Set to `1`/`true`/`yes`/`on`, it is named once in the journal at start; the screen is HTML or plain either way |
    | `memory` | `HERMES_DASHBOARD_PROBE_MEMORY` | default on; `0`/`false`/`no`/`off` turns the memory section off, no event and no details lines (the details then say `Memory: off in the dashboard settings`); see "The memory section" |
    | `cron_notes` | (config only, a mapping) | job id → label, the owner's name for a cron job: the label replaces the job's name under "Needs attention", in the cron list and in cron's lines under it (and in the cron table of the rich view, retired in 1.1.1). Sanitized like a name (a secret, a path or a chat id typed into it is masked) and whole up to 80 characters; an entry whose id or label is not a non-empty string is skipped, anything but a mapping is ignored with a warning; the fallback tick reads the same mapping from its JSON config; see "The cron line" |
+   | `feed` | (config only, a mapping) | optional, off by default (1.1.3): the feed of the phone widgets on `127.0.0.1`. `port`, a whole number from 1024 to 65535; `theme`, one of `telegram` (the default), `midnight`, `ember`, `mono`, `neon`, another theme is `telegram` with a warning; `key_env`, the name of the variable holding the key, `HERMES_DASHBOARD_FEED_KEY` by default, written out so the engine keeps it out of the agent's terminal ("Secrets"). Serves only with the key below; a `feed` that is not a mapping, a bad port, or a `key_env` that is not a variable name or names a bot token's variable, is no feed with a warning. Unset, the plugin listens on no port; see "On your phone's home screen" |
+   | (environment only) | `HERMES_DASHBOARD_FEED_KEY`, or the name `feed.key_env` gives | the feed's key, 32 characters or more (`openssl rand -hex 32`); read from the gateway process's environment when the feed starts, not from the settings; without it a `feed` serves nothing, with a warning |
 
    `cron_notes` takes the job's `id` from `cron/jobs.json`; quote an id YAML would read as a
    number:
@@ -1694,7 +2031,8 @@ importable; to run it, use an interpreter with the engine and `python-telegram-b
 pointing outside the checkout, then that venv's `python -m pytest tests/test_probe_plugin.py`).
 
 `tests/test_invariants.py` reads the plugin's own source and pins seventeen properties a later change
-cannot undo quietly: the bot token is never read, no port is listened on, the drift command
+cannot undo quietly: the bot token is never read, no port is listened on unless the owner sets
+`feed` with a valid key (then only `feed_server.py` binds, and only to `127.0.0.1`), the drift command
 runs without a shell, state goes through the engine's plugin state only, the one task is
 spawned through `ctx.spawn_task`, the run history and `state.db` are opened read-only and
 query-only through one connection function (the only SQLite the plugin opens), nothing under

@@ -36,6 +36,12 @@ ENGINE_JOB_SKIPS: dict[tuple[str, str], str | None] = {
         "tests/test_collect.py",
         "the engine is importable here: the real facade would call provider APIs",
     ): None,
+    # A capability the engine got in 0.23.2: its terminal keeps a variable a ``key_env`` field
+    # names out of the agent's commands. An engine without it has nothing to test it against.
+    (
+        "tests/test_probe_feed.py",
+        "this engine has no _config_declared_key_envs: its terminal passes a key_env variable on",
+    ): None,
     # Windows, for local runs in an engine venv: no os.utime of a link itself, no symlink without
     # the privilege, no time.tzset.
     ("tests/test_context_files.py", "a link's own time cannot be set on this platform"): "win32",
