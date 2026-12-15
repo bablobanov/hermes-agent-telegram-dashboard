@@ -210,7 +210,8 @@ function addAge(parent, moment, color) {
   style(parent.addDate(at), color, 11).applyRelativeStyle();
 }
 
-// A row per window with its share, or per provider with its words ("login expired").
+// A row per window with its share, or per provider with its words ("login expired"). A window
+// without a number says its words, or "?" as the main screen does: never a blank.
 function rowsOf(doc) {
   return doc.limits.flatMap((limit) => {
     if (!limit.windows.length) {
@@ -221,7 +222,7 @@ function rowsOf(doc) {
     return limit.windows.map((window) => ({
       name: `${limit.provider} ${window.scope || window.label}`,
       percent: window.used_percent,
-      words: window.note || "",
+      words: window.note || "?",
       level: window.level,
     }));
   });

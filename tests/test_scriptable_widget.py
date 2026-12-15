@@ -113,12 +113,14 @@ def demo_document() -> dict[str, Any]:
 
 def edge_document(theme: str) -> dict[str, Any]:
     """Demo state 14 with the limits no demo state has: no share (no fill), a share rounded to
-    none, one used up, a window with words and no number, a provider without windows."""
+    none, one used up, a window with words and no number, one with neither (the screen's ``?``),
+    a provider without windows."""
     windows = (
         QuotaWindow("5h", 0.0),
         QuotaWindow("7d", 100.0),
         QuotaWindow("week", 0.2, scope="Fable"),
         QuotaWindow("day", None, note="unlimited"),
+        QuotaWindow("month", None),
     )
     quotas = (
         QuotaMetric("Claude", "official", windows=windows),
@@ -285,7 +287,8 @@ def bearer(key: str) -> dict[str, str]:
 
 class Row(NamedTuple):
     """A row of limits: its name, its window (``None`` for a provider's words), the value at
-    the right (the share, ``⚠`` first on a problem, or the words), its level and its share."""
+    the right (the share, ``⚠`` first on a problem, the words, or the screen's ``?`` for a window
+    with neither), its level and its share."""
 
     name: str
     window: dict[str, Any] | None
@@ -305,7 +308,7 @@ def rows(doc: dict[str, Any]) -> list[Row]:
         for window in limit["windows"]:
             name = f"{limit['provider']} {window['scope'] or window['label']}"
             used, level = window["used_percent"], window["level"]
-            value = (window["note"] or "") if used is None else f"{'⚠ ' if level else ''}{used}%"
+            value = (window["note"] or "?") if used is None else f"{'⚠ ' if level else ''}{used}%"
             out.append(Row(name, window, value, level, used))
     return out
 
@@ -580,6 +583,24 @@ def test_five_windows_draw_the_used_up_last_one_in_medium(reports: dict[str, Any
     large = reports["fresh/large/five-neon.json"]
     assert drawn_names(doc, large) == [f"Claude {label}" for label in "abcde"]
     assert not any(text.endswith(" more") for text in last(large)["texts"])
+
+
+def test_a_window_without_a_number_or_words_says_question_mark(
+    reports: dict[str, Any], docs: dict[str, dict[str, Any]]
+) -> None:
+    """The feed gives the edge's ``month`` window neither a share nor words: wherever its row
+    is drawn, its value is ``?`` as on the main screen, never a blank."""
+    drawn_in = []
+    for family in FAMILIES:
+        for theme in palettes.THEMES:
+            name = f"edge-{theme}.json"
+            shown, _ = shown_rows(docs[name], family)
+            if "Claude month" not in [row.name for row in shown]:
+                continue
+            texts = last(reports[f"fresh/{family}/{name}"])["texts"]
+            assert texts[texts.index("Claude month") + 1] == "?", (family, theme, texts)
+            drawn_in.append(family)
+    assert "large" in drawn_in
 
 
 @pytest.mark.parametrize(("run", "reason"), NO_DATA_RUNS, ids=[r["name"] for r, _ in NO_DATA_RUNS])
