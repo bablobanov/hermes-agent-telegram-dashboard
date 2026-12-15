@@ -228,8 +228,18 @@ setting `feed` and a key the plugin listens on no port and behaves as 1.1.2.
    `HERMES_DASHBOARD_FEED_KEY=<the 64 characters>`, for example in the `.env` of
    `HERMES_HOME`, which Hermes loads at start. The key must have 32 characters or more. Hex,
    because the key may travel in the address (`?key=`), where a `+` reads as a space.
-3. Restart the gateway. Once its Telegram adapter connects, the journal says
-   `feed: serving on loopback port 8787` (INFO).
+3. Restart the gateway. Once its Telegram adapter connects, the plugin logs
+   `feed: serving on loopback port 8787` at INFO: in Hermes' own log,
+   `$HERMES_HOME/logs/agent.log` (INFO and up unless `logging.level` in `config.yaml` says
+   otherwise), not in a journal that keeps WARNING and above. A check on the gateway's host that
+   sends no key, so none can leak:
+
+   ```bash
+   curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8787/v1/feed
+   ```
+
+   It prints `404` while the feed listens (a request without the key gets the empty 404) and
+   `000` when nothing listens on the port.
 
 Each problem turns the feed off with a WARNING in the journal and leaves the message as it was:
 no key, or one shorter than 32 characters (`feed: set HERMES_DASHBOARD_FEED_KEY (32+ characters)
@@ -241,14 +251,15 @@ How the plugin answers:
 
 - `GET /v1/feed` with the key, given once, as `Authorization: Bearer <key>` or as `?key=<key>`,
   gets `200` and the document, with `Cache-Control: no-store`. Every other request gets the same
-  empty `404`: another path or method, no key, a wrong one, two of them, a request line over
-  2,048 bytes. The key is compared in constant time
+  empty `404`: another path or method, no key, a wrong one, two keys in the same place or two that
+  differ, a request line over 2,048 bytes (the right key once in the header and once in the query
+  counts as given once). The key is compared in constant time
 - no request is logged, a refused one included: a request line can carry the key
 - the server starts where the tick loop starts, inside the gateway, never in `register()`: a
   `hermes` command in a terminal loads plugins too and binds nothing. A reconnect keeps the
   server; a reload of plugins closes it, and the new registration binds the port again and serves
-  the last document at once. Each request gets its own thread and one connection, closed after
-  the answer
+  the last document at once. Each connection gets its own thread and carries one request,
+  closed after the answer
 - the document is rebuilt on every tick from the snapshot that tick's screen was built from.
   Before the first tick it says `No data yet`; a tick that cannot build the screen gives
   `Dashboard data unavailable` with the notice's reason. A failure in the feed's own code is
@@ -271,7 +282,7 @@ a new one. The Scriptable widget shows that age.
 |---|---|
 | `contract` | `1`; a widget refuses another number |
 | `dashboard` | the plugin's version |
-| `collected_at` | when the data was read, ISO 8601 with its offset; `null` before the first collection |
+| `collected_at` | when the data was read, ISO 8601 with its offset; `null` before the first collection, or when the screen could not be built |
 | `period_seconds` | the tick's period |
 | `status`, `mark`, `headline` | `normal`, `warning`, `critical` or `unknown`; its mark (🟢 🟡 🔴 ⚪); the words of the top line (`Healthy`) |
 | `attention` | up to three lines of "Needs attention", as the screen words them |
@@ -303,7 +314,8 @@ tailscale funnel --bg --set-path=/v1/feed http://127.0.0.1:8787/v1/feed
 The address is `https://<machine>.<tailnet-name>.ts.net/v1/feed`, and Funnel forwards that path
 only. The first run asks you to approve Funnel for the tailnet (it needs MagicDNS, HTTPS
 certificates and the `funnel` node attribute), and public DNS can take up to 10 minutes. Off:
-`tailscale funnel --https=443 --set-path=/v1/feed off`.
+`tailscale funnel --https=443 --set-path=/v1/feed off`. On Linux, Tailscale's docs run the
+`tailscale funnel` and `tailscale serve` commands with `sudo`.
 
 **Cloudflare Tunnel.** A quick tunnel to try, with no account and no domain
 ([Quick Tunnels](https://developers.cloudflare.com/tunnel/get-started/quick-tunnels/)):
@@ -347,6 +359,8 @@ cloudflared tunnel run hermes-feed
 end with, answers every other request with a 404 before it reaches the plugin. To keep the
 tunnel up after a
 reboot, [run it as a service](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/do-more-with-tunnels/local-management/as-a-service/).
+A Cloudflare tunnel, quick or named, ends TLS at Cloudflare's edge, so Cloudflare sees the key
+and the document; Funnel ends it on your own machine, and its relay cannot decrypt the traffic.
 
 **`tailscale serve`**: nothing public; the phone reaches the feed while the Tailscale app on it is
 connected to your tailnet ([`tailscale serve`](https://tailscale.com/kb/1242/tailscale-serve)).
@@ -355,7 +369,7 @@ connected to your tailnet ([`tailscale serve`](https://tailscale.com/kb/1242/tai
 tailscale serve --bg --set-path=/v1/feed http://127.0.0.1:8787/v1/feed
 ```
 
-The same `ts.net` address as Funnel, for the tailnet only. Off:
+The same `ts.net` address as Funnel, for the tailnet only (with `sudo` on Linux, as above). Off:
 `tailscale serve --https=443 --set-path=/v1/feed off`.
 
 **nginx or Caddy** for a domain of your own, with its certificate. nginx, in the `server` block of
@@ -395,8 +409,8 @@ address.
 
 [KWGT](https://docs.kustom.rocks/) builds a widget from formulas, and its function
 [`wg`](https://docs.kustom.rocks/docs/reference/functions/wg/) reads one JSON path from an address.
-Its documentation shows no way to add a header, so the key goes into the address. One Text item
-is enough:
+Its documentation shows no way to add a header, so the key goes into the address. One Text item,
+and a Shape for the background:
 
 1. Add a KWGT widget to the home screen, open it in the editor, and in the root's Globals add a
    text global `feed` holding the address,
@@ -413,7 +427,7 @@ is enough:
 With the `telegram` theme `colors` is `null` and these two formulas have nothing to read: set a
 palette theme (`midnight`, `ember`, `mono` or `neon`) for this recipe, or choose the two colours
 by hand. The recipe needs nothing beyond the free app; importing a ready `.kwgt` preset made by
-someone else needs KWGT Pro.
+someone else needs KWGT Pro. The global holds the key, so a preset you export or share carries it.
 
 KWGT refreshes only while Android lets it run: allow it to run in the background and take it out
 of battery optimization
@@ -430,15 +444,20 @@ the system's light or dark).
 
 1. Copy the script into Scriptable and run it once in the app: it asks for the key and keeps it
    in the iOS Keychain as `hermes-dashboard-feed-key`, never in the script, its cache or the
-   widget. It sends the key as `Authorization: Bearer`, so the address carries none
+   widget. It sends the key as `Authorization: Bearer`, so the address carries none. A run in the
+   app does not see a widget's Parameter, so after saving the key this first run shows
+   `⚠ No data` and `no feed URL`: the key is kept all the same. With the address also in
+   `FEED_URL` at the top of the script, the run in the app shows the screen
 2. Add a Scriptable widget, choose the script, and put the address,
    `https://dashboard.example.com/v1/feed`, in its Parameter. The script refuses an address that
    is not `https`
 
 When the feed cannot be reached, the widget draws its last good document with `⚠ stale` and how
 long ago it came; with nothing cached it says `⚠ No data` and why (`HTTP 404`, `offline`,
-`no key`, `not https`), never the address. A 404 is a wrong key or address: run the script in the
-app and it asks for the key again.
+`no key`, `not https`), never the address. A 404 is a wrong key or address. To give the key
+again, put the address in `FEED_URL` at the top of the script as well and run the script in the
+app: on the 404 it asks for the key and keeps the new one. Without `FEED_URL` a run in the app
+has no address, gets no 404 and asks for nothing, since the Keychain already holds a key.
 
 The script asks for its next run no sooner than 5 minutes after the last, and iOS decides when
 it comes ([`refreshAfterDate`](https://scriptable.app/docs/reference/listwidget/)): Apple puts a widget
@@ -783,9 +802,12 @@ cut; never the text of a prompt, a context file, a notebook, a pending write or 
   message at ERROR with its id), the record's path at start (INFO) and, for an unforeseen failure
   of a tick, a collector or the render, a traceback. Since 1.1.1, at start: one WARNING when the
   setting `rich` is true, and one with the message id when the record says 1.1.0 sent that message
-  rich ("Rich view: retired in 1.1.1"). Since 1.1.3, with `feed` set: the port it serves on (INFO),
-  a WARNING for a missing or short key, a bad port, a port it cannot bind or an unknown theme,
-  and, for a failure in the feed's own code, a traceback; never a request.
+  rich ("Rich view: retired in 1.1.1"). Since 1.1.3, with `feed` set: the port it serves on
+  (INFO); a WARNING when `feed` is not a mapping, for a missing or short key, a bad port, a port
+  it cannot bind, an unknown theme, a copy of the package without the feed's modules or one that
+  does not import, a server that did not start, and a document still not published; a traceback
+  for the first failure of the feed's own code; the class of a request that failed inside the
+  server, at DEBUG. Never a request.
 - Hermes' auth code behind the limits facade may write a refreshed login back where it came
   from: Claude Code's `~/.claude/.credentials.json` (mode 0600, with a `.credentials.lock` beside
   it) and, on macOS, its Keychain item (through `security`), or Hermes' own `auth.json`, whose

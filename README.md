@@ -83,9 +83,12 @@ are in the plugin's README.
   Hermes may read the Claude Code or Codex CLI login on the host and refresh and save its OAuth
   token
 - asks GitHub for the latest Hermes release without a token at most once per 15 minutes
-- off by default (1.1.3): serves the main screen as JSON on `127.0.0.1` to a phone widget that has the key ([On your phone's home screen](plugin/telegram_dashboard_probe/README.md#on-your-phones-home-screen))
-- touches some engine internals by name and keeps a registry of its own in `sys.modules`; the
-  full list is the [Disclosure](plugin/telegram_dashboard_probe/README.md#disclosure-what-the-plugin-reads-writes-and-sends)
+- off by default (1.1.3): serves the main screen as JSON on `127.0.0.1` to a phone widget that
+  has the key
+  ([On your phone's home screen](plugin/telegram_dashboard_probe/README.md#on-your-phones-home-screen))
+- touches some engine internals by name and keeps a registry of its own in `sys.modules` (with
+  the feed on, a second module holds the feed's last documents); the full list is the
+  [Disclosure](plugin/telegram_dashboard_probe/README.md#disclosure-what-the-plugin-reads-writes-and-sends)
   section
 
 ## License
