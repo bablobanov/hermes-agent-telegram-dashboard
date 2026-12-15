@@ -4,12 +4,14 @@ The script runs in Node on a fake of the Scriptable API, ``tests/scriptable_stub
 members are only those the Scriptable docs list: a call the docs do not have, a value of a type
 they do not take, or a script that throws fails here and not on a phone. Node runs the stub once
 for the module: every demo state in every theme, an edge document (the limits no demo state
-has), ``waiting`` and ``unavailable``, in the three widget sizes, fresh and with the request
-failing.
+has), a document of five windows whose last is used up, ``waiting`` and ``unavailable``, in the
+three widget sizes, fresh and with the request failing.
 
 Pinned: the theme's background (the system's for ``telegram``); the mark and the headline; the
 attention lines a size has room for; a row per window (or per provider's words) with its name
-and share, as many as the size has room for; a bar per window with a number, its fill the share
+and share; when the rows outnumber the room, the loudest (level, then share, then order) drawn
+in the document's order, so a warning is never the one left out, and ``+N more`` for the rest;
+the small widget's one row the loudest; a bar per window with a number, its fill the share
 of the track, in the theme's bar colours (a gradient in ``neon``) or warn and crit by level; the
 Hermes and cron lines; the moment of the data; a refresh in five minutes; the key in the
 request's header and the Keychain only, never drawn and never cached; the cache holds the last
@@ -33,7 +35,7 @@ import sys
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 ROOT = Path(__file__).resolve().parents[1]
 if __name__ == "__main__":
@@ -127,12 +129,27 @@ def edge_document(theme: str) -> dict[str, Any]:
     return feed.build(snapshot, now=st.now, period_seconds=60, zone=UTC, theme=theme)
 
 
+def five_document(theme: str) -> dict[str, Any]:
+    """Five windows in falling shares, the last used up: medium has room for three of them."""
+    shares = {"a": 40.0, "b": 30.0, "c": 20.0, "d": 10.0, "e": 100.0}
+    windows = tuple(QuotaWindow(label, share) for label, share in shares.items())
+    st = demo_state()
+    quotas = (QuotaMetric("Claude", "official", windows=windows),)
+    snapshot = replace(st.snapshot, capacity=CapacitySummary(quotas))
+    return feed.build(snapshot, now=st.now, period_seconds=60, zone=UTC, theme=theme)
+
+
+def state_document(number: int, theme: str = "neon") -> dict[str, Any]:
+    st = next(st for st in states.all_states() if st.number == number)
+    return feed.build(st.snapshot, now=st.now, period_seconds=60, zone=UTC, theme=theme)
+
+
 def demo_text() -> str:
     return json.dumps(demo_document(), indent=2, ensure_ascii=False) + "\n"
 
 
 def documents() -> dict[str, dict[str, Any]]:
-    """Every demo state in every theme, the edge, ``waiting`` and ``unavailable``, by file."""
+    """Every demo state in every theme, the edge, the five, ``waiting``, ``unavailable``."""
     docs: dict[str, dict[str, Any]] = {}
     for theme in palettes.THEMES:
         for st in states.all_states():
@@ -140,6 +157,7 @@ def documents() -> dict[str, dict[str, Any]]:
                 st.snapshot, now=st.now, period_seconds=60, zone=UTC, theme=theme
             )
         docs[f"edge-{theme}.json"] = edge_document(theme)
+        docs[f"five-{theme}.json"] = five_document(theme)
         docs[f"waiting-{theme}.json"] = feed.waiting(period_seconds=60, theme=theme)
         docs[f"unavailable-{theme}.json"] = feed.unavailable(
             "screen not built: KeyError", period_seconds=60, theme=theme
@@ -265,31 +283,54 @@ def bearer(key: str) -> dict[str, str]:
     return {"Authorization": f"Bearer {key}"}
 
 
-Row = tuple[str, dict[str, Any] | None, str]
+class Row(NamedTuple):
+    """A row of limits: its name, its window (``None`` for a provider's words), the value at
+    the right (the share, ``⚠`` first on a problem, or the words), its level and its share."""
+
+    name: str
+    window: dict[str, Any] | None
+    value: str
+    level: int
+    used: int | None
 
 
 def rows(doc: dict[str, Any]) -> list[Row]:
-    """The rows of limits in order: the name, the window (``None`` for a provider's words) and
-    the value at the right (the share, ``⚠`` first on a problem, or the words)."""
+    """The rows of limits in the document's order."""
     out: list[Row] = []
     for limit in doc["limits"]:
         if not limit["windows"]:
-            out.append((limit["provider"], None, limit["state"] or ""))
+            words = limit["state"] or ""
+            level = 1 if words.startswith("⚠") else 0
+            out.append(Row(limit["provider"], None, words, level, None))
         for window in limit["windows"]:
             name = f"{limit['provider']} {window['scope'] or window['label']}"
-            used = window["used_percent"]
-            mark = "⚠ " if window["level"] > 0 else ""
-            out.append((name, window, (window["note"] or "") if used is None else f"{mark}{used}%"))
+            used, level = window["used_percent"], window["level"]
+            value = (window["note"] or "") if used is None else f"{'⚠ ' if level else ''}{used}%"
+            out.append(Row(name, window, value, level, used))
     return out
 
 
+def loudest(every: list[Row], room: int) -> list[Row]:
+    """Ruling R8: the ``room`` loudest rows (level, then share with none last, then order), in
+    the document's order."""
+
+    def loudness(index: int) -> tuple[int, int, int]:
+        row = every[index]
+        return (-row.level, -(row.used if row.used is not None else -1), index)
+
+    return [every[i] for i in sorted(sorted(range(len(every)), key=loudness)[:room])]
+
+
 def shown_rows(doc: dict[str, Any], family: str) -> tuple[list[Row], int]:
-    """The rows a size draws and how many it leaves out."""
+    """The rows a size draws and how many it leaves out (``+N more``; the small widget has no
+    such line)."""
     every = rows(doc)
     room = ROWS[family]
-    if family == "small" or len(every) <= room:
-        return every[:room], 0
-    return every[: room - 1], len(every) - room + 1
+    if len(every) <= room:
+        return every, 0
+    if family == "small":
+        return loudest(every, room), 0
+    return loudest(every, room - 1), len(every) - room + 1
 
 
 def bars(node: dict[str, Any]) -> list[dict[str, Any]]:
@@ -333,7 +374,9 @@ def bar_colours(window: dict[str, Any], colors: dict[str, str]) -> list[str]:
 def bar_problems(doc: dict[str, Any], family: str, widget: dict[str, Any]) -> list[str]:
     colors = doc["theme"]["colors"]
     shown, _ = shown_rows(doc, family)
-    windows = [w for _, w, _ in shown if w is not None and w["used_percent"] is not None]
+    windows = [
+        r.window for r in shown if r.window is not None and r.window["used_percent"] is not None
+    ]
     drawn = bars(widget)
     if len(drawn) != len(windows):
         return [f"{len(drawn)} bars for {len(windows)} windows with a number"]
@@ -393,8 +436,11 @@ def drawn_problems(doc: dict[str, Any], family: str, report: dict[str, Any]) -> 
     problems += [f"attention {line!r} drawn" for line in doc["attention"][room:] if line in texts]
     problems += bar_problems(doc, family, widget)
     shown, more = shown_rows(doc, family)
-    drawn_rows = [text for name, _, value in shown for text in (name, value)]
+    drawn_rows = [text for row in shown for text in (row.name, row.value)]
     problems += [f"no row text {text!r}" for text in drawn_rows if text not in texts]
+    names = {row.name for row in rows(doc)}
+    if [text for text in texts if text in names] != [row.name for row in shown]:
+        problems.append(f"rows {[t for t in texts if t in names]}, want {[r.name for r in shown]}")
     if more and f"+{more} more" not in texts:
         problems.append(f"no '+{more} more'")
     footer = [hermes_line(doc), cron_line(doc)] if family != "small" else []
@@ -484,6 +530,56 @@ def test_a_failed_request_draws_the_cache_as_stale(
             found.append(f"requests {sent(report)}")
         problems += [f"{name}: {problem}" for problem in found]
     assert not problems, failed(problems)
+
+
+def drawn_names(doc: dict[str, Any], report: dict[str, Any]) -> list[str]:
+    """The names of the rows a widget drew, in its order, read off its texts."""
+    names = {row.name for row in rows(doc)}
+    return [text for text in last(report)["texts"] if text in names]
+
+
+@pytest.mark.parametrize("family", FAMILIES)
+def test_a_loud_row_is_never_the_one_left_out(
+    reports: dict[str, Any], docs: dict[str, dict[str, Any]], family: str
+) -> None:
+    """Ruling R8, read off what was drawn: no row left out is louder than a row drawn."""
+    problems = []
+    for name, doc in docs.items():
+        drawn = drawn_names(doc, reports[f"fresh/{family}/{name}"])
+        levels = {row.name: row.level for row in rows(doc)}
+        hidden = [levels[row] for row in levels if row not in drawn]
+        if hidden and drawn and max(hidden) > min(levels[row] for row in drawn):
+            problems.append(f"{name}: drew {drawn}, left out a louder row ({levels})")
+    assert not problems, failed(problems)
+
+
+def test_state_17_draws_its_warnings_past_the_row_limit(reports: dict[str, Any]) -> None:
+    """Six windows: medium has room for three and ``+3 more``; Codex 93 % (level 1) and the
+    used-up Fable window (level 2) are drawn, the rows in the document's order; small draws
+    the used-up window."""
+    doc = state_document(17)
+    medium = last(reports["fresh/medium/s17-neon.json"])
+    assert drawn_names(doc, reports["fresh/medium/s17-neon.json"]) == [
+        "Claude week",
+        "Claude Fable",
+        "Codex 5h",
+    ]
+    assert {"⚠ 100%", "⚠ 93%", "+3 more"} <= set(medium["texts"])
+    assert drawn_names(doc, reports["fresh/small/s17-neon.json"]) == ["Claude Fable"]
+
+
+def test_five_windows_draw_the_used_up_last_one_in_medium(reports: dict[str, Any]) -> None:
+    doc = five_document("neon")
+    assert drawn_names(doc, reports["fresh/medium/five-neon.json"]) == [
+        "Claude a",
+        "Claude b",
+        "Claude e",
+    ]
+    assert {"⚠ 100%", "+2 more"} <= set(last(reports["fresh/medium/five-neon.json"])["texts"])
+    assert drawn_names(doc, reports["fresh/small/five-neon.json"]) == ["Claude e"]
+    large = reports["fresh/large/five-neon.json"]
+    assert drawn_names(doc, large) == [f"Claude {label}" for label in "abcde"]
+    assert not any(text.endswith(" more") for text in last(large)["texts"])
 
 
 @pytest.mark.parametrize(("run", "reason"), NO_DATA_RUNS, ids=[r["name"] for r, _ in NO_DATA_RUNS])

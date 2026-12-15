@@ -2,9 +2,11 @@
 // screen of the Hermes Telegram dashboard from its JSON feed (contract 1).
 //
 // Setup: turn the plugin's feed on (a port and a key) and put HTTPS in front of it (a reverse
-// proxy or a tunnel). Copy this file into Scriptable and run it once in the app: it asks for the
-// feed key and keeps it in the iOS Keychain, never in this file, the cache or the widget. Then add
-// a Scriptable widget, choose this script and put the feed URL in its Parameter (or in FEED_URL).
+// proxy or a tunnel). The address must be https: the key is never sent over plain http (with
+// Tailscale, `tailscale serve` or Funnel gives an https address). Copy this file into Scriptable
+// and run it once in the app: it asks for the feed key and keeps it in the iOS Keychain, never in
+// this file, the cache or the widget. Then add a Scriptable widget, choose this script and put
+// the feed URL in its Parameter (or in FEED_URL).
 //
 // iOS refreshes the widget about every 5 minutes. When the feed cannot be reached, the widget
 // draws the last good document with "⚠ stale" and how long ago it came; with nothing cached it
@@ -121,7 +123,7 @@ function familyOf() {
   return config.runsInWidget ? "small" : "medium";
 }
 
-// Small: the headline, the first row, the moment. Medium and large: the headline with the
+// Small: the headline, the loudest row, the moment. Medium and large: the headline with the
 // moment, what needs attention, the limits, the Hermes and cron line.
 function drawFeed(doc, family, stale) {
   const colors = paletteOf(doc.theme);
@@ -146,7 +148,7 @@ function drawFeed(doc, family, stale) {
   const rows = rowsOf(doc);
   const room = LAYOUT[family].rows;
   const cut = !small && rows.length > room; // the last row then says how many more
-  const shown = rows.slice(0, cut ? room - 1 : room);
+  const shown = pickRows(rows, cut ? room - 1 : room);
   for (const row of shown) addRow(widget, row, colors, family);
   if (cut) addLine(widget, `+${rows.length - shown.length} more`, colors.mut, 11);
   widget.addSpacer(null);
@@ -223,6 +225,17 @@ function rowsOf(doc) {
       level: window.level,
     }));
   });
+}
+
+// The rows that fit: when not all do, the loudest (level, then share, then order) are kept, so a
+// warning is never the one left out, and drawn in the document's order, so rows never jump.
+function pickRows(rows, room) {
+  if (rows.length <= room) return rows;
+  const share = (row) => (row.percent === null ? -1 : row.percent);
+  const loudest = rows
+    .map((row, index) => ({ row, index }))
+    .sort((a, b) => b.row.level - a.row.level || share(b.row) - share(a.row) || a.index - b.index);
+  return loudest.slice(0, room).sort((a, b) => a.index - b.index).map((item) => item.row);
 }
 
 // The name, the bar, the share (or the words) at the right edge; small puts the bar under them.
