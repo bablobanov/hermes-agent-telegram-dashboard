@@ -534,7 +534,7 @@ function out(phone, element) {
   if (n.type === "date") return { type: "date", date_ms: p.date.getTime(), style: n.style ?? "date", ...text };
   if (n.type === "spacer") return { type: "spacer", length: p.length };
   const box = {
-    type: n.type, background: colorOut(p.backgroundColor),
+    type: n.type, background: colorOut(p.backgroundColor), spacing: p.spacing ?? null,
     gradient: gradientOut(phone, p.backgroundGradient), padding: n.padding ?? null,
     children: n.children.map((child) => out(phone, child)),
   };

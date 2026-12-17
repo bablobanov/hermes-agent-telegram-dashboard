@@ -40,14 +40,15 @@ const MUTED_MARK = "⚪"; // the feed's mark for "unknown": stale data shows no 
 // age, the footer), the space between lines. Large is twice as tall as medium and draws more,
 // as the Telegram screen does: what works, what was not checked, each limit's time to its reset
 // (in columns of their own: `value`, `reset`) and the paused jobs; its eight rows, three notes
-// and two lines of the screen fit the large widget of a 6.1" phone (310 by 330 points inside).
-// `roomy`: large with ROOMY_LINES lines or fewer, the blocks' titles and bigger type.
+// and two lines of the screen and the stale line fit the large widget of a 6.1" phone (310 by
+// 330 points inside; the test's budget counts a line as 1.2 of its type and a flexible spacer
+// as 8). `roomy`: large with ROOMY_LINES lines or fewer, the blocks' titles and bigger type.
 const LAYOUT = {
   small: { attention: 0, rows: 1, bar: 110, height: 6, name: 92, head: 15, row: 12, note: 11, gap: 2 },
   medium: { attention: 2, rows: 4, bar: 150, height: 6, name: 92, head: 15, row: 12, note: 11, gap: 2 },
   large: {
-    attention: 3, rows: 8, bar: 92, height: 8, name: 96, value: 52, reset: 46,
-    head: 18, row: 14, note: 13, gap: 4, roomy: { head: 19, row: 15, note: 14, height: 9 },
+    attention: 3, rows: 8, bar: 84, height: 8, name: 96, value: 52, reset: 46,
+    head: 18, row: 14, note: 13, gap: 3, roomy: { head: 19, row: 15, note: 14, height: 9, gap: 4 },
   },
 };
 const ROOMY_LINES = 9;
@@ -241,28 +242,29 @@ function drawFeed(doc, family, stale) {
 }
 
 // Large, as the Telegram screen: the headline; "Needs attention"; what works and what was not
-// checked; "Limits used", each with its time to the reset; Hermes and cron. The blocks spread
-// over the height. With more than ROOMY_LINES lines of notes, screen and rows the titles go and
-// the type gets smaller, so eight rows, three notes and two screen lines fit a 6.1" phone.
+// checked; "Limits used", each with its time to the reset; Hermes and cron. Roomy (ROOMY_LINES
+// lines or fewer of notes, screen, rows and the stale line): titles, bigger type, the blocks
+// spread over the height. Else no titles, smaller type and gaps, one flexible spacer (above the
+// footer): eight rows, three notes, two screen lines and the stale line fit a 6.1" phone.
 function drawLarge(doc, colors, stale) {
   const rows = rowsOf(doc);
   const notes = doc.attention.slice(0, LAYOUT.large.attention);
   const screen = screenLines(doc);
-  const lines = notes.length + screen.length + Math.min(rows.length, LAYOUT.large.rows);
-  const roomy = lines <= ROOMY_LINES;
+  const shown = Math.min(rows.length, LAYOUT.large.rows);
+  const roomy = notes.length + screen.length + shown + (stale ? 1 : 0) <= ROOMY_LINES;
   const size = roomy ? { ...LAYOUT.large, ...LAYOUT.large.roomy } : LAYOUT.large;
   const widget = newWidget(colors);
   widget.spacing = size.gap;
   addHead(widget, doc, colors, stale, false, size);
   const block = (title, texts, color) => {
     if (!texts.length) return;
-    widget.addSpacer(null);
+    if (roomy) widget.addSpacer(null);
     if (roomy && title) addLine(widget, title, colors.ink, size.note, true);
     for (const text of texts) addLine(widget, text, color, size.note);
   };
   block(TITLES.attention, notes, colors.warn);
   block(null, screen, colors.mut);
-  widget.addSpacer(null);
+  widget.addSpacer(roomy ? null : 4);
   if (roomy) addLine(widget, TITLES.limits, colors.ink, size.note, true);
   addRows(widget, rows, colors, "large", size);
   widget.addSpacer(null);
@@ -422,7 +424,9 @@ function addRow(parent, row, colors, family, size = LAYOUT[family]) {
   if (numbered && !small) addBar(line, row, colors, size);
   line.addSpacer(null);
   const value = numbered ? `${row.level > 0 ? "⚠ " : ""}${row.percent}%` : row.words;
-  if (family === "large") {
+  // Large's columns are for a share and its reset; words ("⚠ login expired") take the row's
+  // width, as in medium, with no column held empty for a reset.
+  if (family === "large" && numbered) {
     addCell(line, value, levelColor(row, colors), size.row, numbered, size.value);
     addCell(line, row.reset, colors.mut, size.note, false, size.reset);
     return;

@@ -692,24 +692,86 @@ def large_problems(doc: dict[str, Any], run: dict[str, Any]) -> list[str]:
     screen = [next((line for line in lines if line.startswith(s)), None) for s in SCREEN_LINES]
     problems = [f"no screen line {line!r}" for line in screen if line and line not in texts]
     shown, _ = shown_rows(doc, "large")
-    resets = [reset_words(r.window["resets_at"], run["started_ms"]) for r in shown if r.window]
+    numbered = [r.window for r in shown if r.window and r.window["used_percent"] is not None]
+    resets = [reset_words(w["resets_at"], run["started_ms"]) for w in numbered]
     problems += [f"no reset {words!r}" for words in resets if words and words not in texts]
-    if roomy(doc):
+    spacious = roomy(doc, STALE in texts)
+    if spacious:
         problems += [f"no title {title!r}" for title in LARGE_TITLES if title not in texts]
     else:
         problems += [f"title {title!r} drawn" for title in LARGE_TITLES if title in texts]
-    if (ATTENTION_TITLE in texts) != (roomy(doc) and bool(doc["attention"])):
+    if (ATTENTION_TITLE in texts) != (spacious and bool(doc["attention"])):
         problems.append(f"attention title drawn: {ATTENTION_TITLE in texts}")
+    words = [r.value for r in shown if r.window is None or r.window["used_percent"] is None]
+    problems += [f"words {text!r} in a column" for text in words if in_column(run["widget"], text)]
     return problems
 
 
-def roomy(doc: dict[str, Any]) -> bool:
-    """Large with ``ROOMY_LINES`` lines of notes, screen and rows or fewer: the blocks' titles
-    (the limits' always, the attention's when there are notes) and bigger type."""
+def roomy(doc: dict[str, Any], stale: bool = False) -> bool:
+    """Large with ``ROOMY_LINES`` lines of notes, screen, rows and the stale line or fewer: the
+    blocks' titles (the limits' always, the attention's when there are notes) and bigger type."""
     lines = doc["text"].split("\n")
     screen = [s for s in SCREEN_LINES if any(line.startswith(s) for line in lines)]
     notes = doc["attention"][: ATTENTION["large"]]
-    return len(notes) + len(screen) + min(len(rows(doc)), ROWS["large"]) <= ROOMY_LINES
+    shown = min(len(rows(doc)), ROWS["large"])
+    return len(notes) + len(screen) + shown + int(stale) <= ROOMY_LINES
+
+
+def in_column(node: dict[str, Any], text: str) -> bool:
+    """Whether ``text`` is drawn in a stack of a fixed width (a column of large's rows), where
+    words longer than a share are cut."""
+    for child in node.get("children", []):
+        if child["type"] == "text" and child["text"] == text:
+            size = node.get("size")
+            return bool(size and size[0] > 0)
+        if child["type"] != "text" and in_column(child, text):
+            return True
+    return False
+
+
+# The large widget of a 6.1" iPhone (338 by 354 points) less the script's padding (14 and 12 a
+# side), and how the budget counts: a line as 1.2 of its type (the system font's line is about
+# 1.19 of it), a flexible spacer as 8, the default spacing of iOS's stacks, so at least that.
+LARGE_INSIDE = (310, 330)
+LINE_HEIGHT = 1.2
+FLEXIBLE = 8
+
+
+def type_size(node: dict[str, Any]) -> float:
+    match = re.search(r"\(([\d.]+)\)", node["font"] or "")
+    assert match, f"a text without a size of type: {node}"
+    return float(match.group(1))
+
+
+def height(node: dict[str, Any], across: bool = False) -> float:
+    """The height ``node`` takes by the budget; ``across``: in a horizontal stack, where a spacer
+    takes width, not height."""
+    if node["type"] in ("text", "date"):
+        return LINE_HEIGHT * type_size(node)
+    if node["type"] == "spacer":
+        return 0 if across else (FLEXIBLE if node["length"] is None else node["length"])
+    size = node.get("size")
+    if size and size[1] > 0:
+        return size[1]
+    children = node["children"]
+    if node["type"] == "stack" and node["layout"] == "h":
+        return max((height(child, across=True) for child in children), default=0)
+    gaps = (node["spacing"] or 0) * max(len(children) - 1, 0)
+    return sum(height(child) for child in children) + gaps
+
+
+def row_width(row: dict[str, Any]) -> float | None:
+    """The width of a row of fixed parts (stacks of a fixed width, spacers) with its gaps;
+    ``None`` for a row with a part of no fixed width (a text that takes what is left)."""
+    parts = []
+    for child in row["children"]:
+        if child["type"] == "spacer":
+            parts.append(FLEXIBLE if child["length"] is None else child["length"])
+        elif child["type"] == "stack" and child["size"] and child["size"][0] > 0:
+            parts.append(child["size"][0])
+        else:
+            return None
+    return sum(parts) + (row["spacing"] or 0) * max(len(parts) - 1, 0)
 
 
 def drawn_problems(
@@ -846,25 +908,79 @@ def test_a_clear_background_is_clear_in_every_size_over_any_theme(
     assert backgrounds == dict.fromkeys(FAMILIES, "#00000000")
 
 
-def test_a_full_large_widget_drops_its_titles_and_still_draws_every_line(
-    docs: dict[str, dict[str, Any]], tmp_path: Path
-) -> None:
-    """Three notes, the screen's line of what works and nine windows: more than ``ROOMY_LINES``,
-    so no titles (no demo state is that full), and still the notes, the line, seven rows with
-    ``+2 more``, their resets and the footer."""
-    base = docs[DEMO_FILE]
+WORKS_LINE = "✓\xa0Gateway ✓\xa0Telegram ✓\xa0Backup ✓\xa0Drift ✓\xa0Cron"
+UNCHECKED_LINE = "❔ Not checked: Grok limits (unavailable)"
+
+
+def large_doc(base: dict[str, Any], notes: int, screen: int, windows: int) -> dict[str, Any]:
+    """``base`` with ``notes`` lines of attention, the first ``screen`` of the screen's two lines
+    (what works, what was not checked) and ``windows`` numbered windows, one per provider."""
     window = next(w for limit in base["limits"] for w in limit["windows"] if w["resets_at"])
     limits = [
         {"provider": f"P{i}", "state": None, "windows": [{**window, "label": f"w{i}"}]}
-        for i in range(9)
+        for i in range(windows)
     ]
-    doc = {**base, "attention": ["one", "two", "three"], "limits": limits}
-    assert not roomy(doc) and any(line.startswith("✓") for line in doc["text"].split("\n"))
-    (tmp_path / "full.json").write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
-    got = run_stub(SCRIPT, tmp_path, [phone("full", "large", ok("full.json"), now=clock(doc))])
-    problems = drawn_problems(doc, "large", got["full"])
+    kept = [line for line in base["text"].split("\n") if not line.startswith(SCREEN_LINES)]
+    text = "\n".join([kept[0], *[WORKS_LINE, UNCHECKED_LINE][:screen], *kept[1:]])
+    attention = [f"note {i}" for i in range(notes)]
+    return {**base, "attention": attention, "limits": limits, "text": text}
+
+
+def test_large_fits_a_6_1_inch_iphone_fresh_and_stale_roomy_and_full(
+    docs: dict[str, dict[str, Any]], tmp_path: Path
+) -> None:
+    """Codex 17.12: every mix of notes (0-3) and screen lines (0-2), with as many windows as
+    roomy takes beside the stale line and with nine (full: no titles, seven rows and ``+2 more``),
+    fresh and from the cache with ``⚠ stale``: all drawn, the height within the budget of a 6.1"
+    iPhone's large widget and every row of fixed parts within its width (no demo state is that
+    full)."""
+    cases, runs = {}, []
+    for notes in range(4):
+        for screen in range(3):
+            for windows in {max(1, ROOMY_LINES - 1 - notes - screen), 9}:
+                name = f"n{notes}-s{screen}-w{windows}"
+                doc = large_doc(docs[DEMO_FILE], notes, screen, windows)
+                (tmp_path / name).write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
+                cases[name] = doc
+                at = clock(doc)
+                runs.append(phone(f"fresh/{name}", "large", ok(name), now=at))
+                stale = {"times": 2, "minutes_between": STALE_MINUTES, "now": at}
+                runs.append(phone(f"stale/{name}", "large", ok(name), OFFLINE, **stale))
+    got, problems = run_stub(SCRIPT, tmp_path, runs), []
+    for run_name, report in got.items():
+        doc = cases[run_name.partition("/")[2]]
+        old = run_name.startswith("stale/") and is_old(doc, STALE_MINUTES)
+        found = drawn_problems(doc, "large", report, old)
+        widget = last(report)["widget"]
+        if height(widget) > LARGE_INSIDE[1]:
+            found.append(f"height {height(widget):.1f} > {LARGE_INSIDE[1]}")
+        widths = [row_width(child) for child in widget["children"] if child["type"] == "stack"]
+        found += [f"row width {w} > {LARGE_INSIDE[0]}" for w in widths if w and w > LARGE_INSIDE[0]]
+        problems += [f"{run_name}: {problem}" for problem in found]
     assert not problems, failed(problems)
-    assert "+2 more" in last(got["full"])["texts"]
+    assert "+2 more" in last(got["fresh/n3-s2-w9"])["texts"]
+
+
+def test_large_gives_words_the_row_not_a_column(
+    docs: dict[str, dict[str, Any]], tmp_path: Path
+) -> None:
+    """Codex 17.12: a provider's words (``⚠ login expired``) and a window's words without a
+    number are drawn across the row, not in the share's column of 52 points where they are cut."""
+    base = docs[DEMO_FILE]
+    window = next(w for limit in base["limits"] for w in limit["windows"] if w["resets_at"])
+    unnumbered = {**window, "label": "w", "used_percent": None, "note": "not observed"}
+    limits = [
+        {"provider": "Gone", "state": "⚠ login expired", "windows": []},
+        {"provider": "Odd", "state": None, "windows": [unnumbered]},
+    ]
+    doc = {**base, "limits": limits}
+    (tmp_path / "words.json").write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
+    got = run_stub(SCRIPT, tmp_path, [phone("words", "large", ok("words.json"), now=clock(doc))])
+    widget = last(got["words"])["widget"]
+    problems = drawn_problems(doc, "large", got["words"])
+    words = ("⚠ login expired", "not observed")
+    problems += [f"{text!r} in a column" for text in words if in_column(widget, text)]
+    assert not problems, failed(problems)
 
 
 @pytest.mark.parametrize("family", FAMILIES)
