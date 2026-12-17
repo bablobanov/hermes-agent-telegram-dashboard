@@ -41,14 +41,17 @@ const MUTED_MARK = "⚪"; // the feed's mark for "unknown": stale data shows no 
 // as the Telegram screen does: what works, what was not checked, each limit's time to its reset
 // (in columns of their own: `value`, `reset`) and the paused jobs; its eight rows, three notes
 // and two lines of the screen fit the large widget of a 6.1" phone (310 by 330 points inside).
+// `roomy`: large with ROOMY_LINES lines or fewer, the blocks' titles and bigger type.
 const LAYOUT = {
   small: { attention: 0, rows: 1, bar: 110, height: 6, name: 92, head: 15, row: 12, note: 11, gap: 2 },
   medium: { attention: 2, rows: 4, bar: 150, height: 6, name: 92, head: 15, row: 12, note: 11, gap: 2 },
   large: {
     attention: 3, rows: 8, bar: 92, height: 8, name: 96, value: 52, reset: 46,
-    head: 18, row: 14, note: 13, gap: 4,
+    head: 18, row: 14, note: 13, gap: 4, roomy: { head: 19, row: 15, note: 14, height: 9 },
   },
 };
+const ROOMY_LINES = 9;
+const TITLES = { attention: "🛠 Needs attention", limits: "🧠 Limits used" };
 // The screen's lines the feed has no fields for, taken from its text as the screen words them
 // (large only): what works ("✓ Gateway ✓ Telegram …") and what was not checked ("❔ …"),
 // the first line that starts with each mark.
@@ -216,14 +219,60 @@ function familyOf() {
   return config.runsInWidget ? "small" : "medium";
 }
 
-// Small: the headline, the loudest row, the moment. Medium and large: the headline with the
-// moment, what needs attention, the limits, the Hermes and cron line.
+// Small: the headline, the loudest row, the moment. Medium: the headline with the moment, what
+// needs attention, the limits, the Hermes and cron line. Large: drawLarge.
 function drawFeed(doc, family, stale) {
   const colors = paletteOf(doc.theme);
+  if (family === "large") return drawLarge(doc, colors, stale);
   const small = family === "small";
   const size = LAYOUT[family];
   const widget = newWidget(colors);
   widget.spacing = size.gap;
+  addHead(widget, doc, colors, stale, small, size);
+  for (const line of doc.attention.slice(0, size.attention)) {
+    addLine(widget, line, colors.warn, size.note);
+  }
+  widget.addSpacer(small ? null : 4);
+  addRows(widget, rowsOf(doc), colors, family, size);
+  widget.addSpacer(null);
+  if (small) addAge(widget, doc.collected_at, colors.mut, size.note);
+  else addFooter(widget, doc, colors, family);
+  return widget;
+}
+
+// Large, as the Telegram screen: the headline; "Needs attention"; what works and what was not
+// checked; "Limits used", each with its time to the reset; Hermes and cron. The blocks spread
+// over the height. With more than ROOMY_LINES lines of notes, screen and rows the titles go and
+// the type gets smaller, so eight rows, three notes and two screen lines fit a 6.1" phone.
+function drawLarge(doc, colors, stale) {
+  const rows = rowsOf(doc);
+  const notes = doc.attention.slice(0, LAYOUT.large.attention);
+  const screen = screenLines(doc);
+  const lines = notes.length + screen.length + Math.min(rows.length, LAYOUT.large.rows);
+  const roomy = lines <= ROOMY_LINES;
+  const size = roomy ? { ...LAYOUT.large, ...LAYOUT.large.roomy } : LAYOUT.large;
+  const widget = newWidget(colors);
+  widget.spacing = size.gap;
+  addHead(widget, doc, colors, stale, false, size);
+  const block = (title, texts, color) => {
+    if (!texts.length) return;
+    widget.addSpacer(null);
+    if (roomy && title) addLine(widget, title, colors.ink, size.note, true);
+    for (const text of texts) addLine(widget, text, color, size.note);
+  };
+  block(TITLES.attention, notes, colors.warn);
+  block(null, screen, colors.mut);
+  widget.addSpacer(null);
+  if (roomy) addLine(widget, TITLES.limits, colors.ink, size.note, true);
+  addRows(widget, rows, colors, "large", size);
+  widget.addSpacer(null);
+  addFooter(widget, doc, colors, "large");
+  return widget;
+}
+
+// The headline with its mark (muted for old data) and, but in small, the moment beside it;
+// under it the line of "⚠ stale" when the data is.
+function addHead(widget, doc, colors, stale, small, size) {
   const head = widget.addStack();
   head.centerAlignContent();
   const mark = stale && stale.old ? MUTED_MARK : doc.mark;
@@ -231,22 +280,14 @@ function drawFeed(doc, family, stale) {
   head.addSpacer(null);
   if (!small) addAge(head, doc.collected_at, colors.mut, size.note);
   if (stale) addStale(widget, stale, colors);
-  for (const line of doc.attention.slice(0, size.attention)) {
-    addLine(widget, line, colors.warn, size.note);
-  }
-  const large = family === "large";
-  if (large) for (const line of screenLines(doc)) addLine(widget, line, colors.mut, size.note);
-  // Large has room to spare: the rows sit in the middle, between the notes and the footer.
-  widget.addSpacer(small || large ? null : 4);
-  const rows = rowsOf(doc);
-  const cut = !small && rows.length > size.rows; // the last row then says how many more
+}
+
+// The rows that fit the size; when not all do, the last line says how many more (not in small).
+function addRows(widget, rows, colors, family, size) {
+  const cut = family !== "small" && rows.length > size.rows;
   const shown = pickRows(rows, cut ? size.rows - 1 : size.rows);
-  for (const row of shown) addRow(widget, row, colors, family);
+  for (const row of shown) addRow(widget, row, colors, family, size);
   if (cut) addLine(widget, `+${rows.length - shown.length} more`, colors.mut, size.note);
-  widget.addSpacer(null);
-  if (small) addAge(widget, doc.collected_at, colors.mut, size.note);
-  else addFooter(widget, doc, colors, family);
-  return widget;
 }
 
 // The first line of the screen's text that starts as each of SCREEN_LINES does, in that order.
@@ -368,9 +409,8 @@ function pickRows(rows, room) {
 
 // The name, the bar, the share (or the words) at the right edge; small puts the bar under them.
 // Every row holds a flexible spacer, so it is as wide as the widget and starts at its left.
-function addRow(parent, row, colors, family) {
+function addRow(parent, row, colors, family, size = LAYOUT[family]) {
   const small = family === "small";
-  const size = LAYOUT[family];
   const numbered = row.percent !== null;
   const line = parent.addStack();
   line.centerAlignContent();

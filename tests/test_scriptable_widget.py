@@ -86,6 +86,10 @@ ATTENTION = {"small": 0, "medium": 2, "large": 3}
 ROWS = {"small": 1, "medium": 4, "large": 8}
 # The screen's lines the large widget takes from the feed's text: what works, what was not checked.
 SCREEN_LINES = ("✓", "❔")  # the marks only: the screen puts a no-break space after ✓
+# Large draws its blocks' titles with this many lines of notes, screen and rows or fewer.
+ROOMY_LINES = 9
+LARGE_TITLES = ("🧠 Limits used",)
+ATTENTION_TITLE = "🛠 Needs attention"
 STALE = "⚠ stale"
 STALE_MINUTES = 25
 # The feed's mark for "unknown": what a stale document's mark is drawn as (no green for old data).
@@ -690,7 +694,22 @@ def large_problems(doc: dict[str, Any], run: dict[str, Any]) -> list[str]:
     shown, _ = shown_rows(doc, "large")
     resets = [reset_words(r.window["resets_at"], run["started_ms"]) for r in shown if r.window]
     problems += [f"no reset {words!r}" for words in resets if words and words not in texts]
+    if roomy(doc):
+        problems += [f"no title {title!r}" for title in LARGE_TITLES if title not in texts]
+    else:
+        problems += [f"title {title!r} drawn" for title in LARGE_TITLES if title in texts]
+    if (ATTENTION_TITLE in texts) != (roomy(doc) and bool(doc["attention"])):
+        problems.append(f"attention title drawn: {ATTENTION_TITLE in texts}")
     return problems
+
+
+def roomy(doc: dict[str, Any]) -> bool:
+    """Large with ``ROOMY_LINES`` lines of notes, screen and rows or fewer: the blocks' titles
+    (the limits' always, the attention's when there are notes) and bigger type."""
+    lines = doc["text"].split("\n")
+    screen = [s for s in SCREEN_LINES if any(line.startswith(s) for line in lines)]
+    notes = doc["attention"][: ATTENTION["large"]]
+    return len(notes) + len(screen) + min(len(rows(doc)), ROWS["large"]) <= ROOMY_LINES
 
 
 def drawn_problems(
@@ -825,6 +844,27 @@ def test_a_clear_background_is_clear_in_every_size_over_any_theme(
     got = run_stub(script, tmp_path, runs)
     backgrounds = {f: last(got[f"clear/{f}"])["widget"]["background"] for f in FAMILIES}
     assert backgrounds == dict.fromkeys(FAMILIES, "#00000000")
+
+
+def test_a_full_large_widget_drops_its_titles_and_still_draws_every_line(
+    docs: dict[str, dict[str, Any]], tmp_path: Path
+) -> None:
+    """Three notes, the screen's line of what works and nine windows: more than ``ROOMY_LINES``,
+    so no titles (no demo state is that full), and still the notes, the line, seven rows with
+    ``+2 more``, their resets and the footer."""
+    base = docs[DEMO_FILE]
+    window = next(w for limit in base["limits"] for w in limit["windows"] if w["resets_at"])
+    limits = [
+        {"provider": f"P{i}", "state": None, "windows": [{**window, "label": f"w{i}"}]}
+        for i in range(9)
+    ]
+    doc = {**base, "attention": ["one", "two", "three"], "limits": limits}
+    assert not roomy(doc) and any(line.startswith("✓") for line in doc["text"].split("\n"))
+    (tmp_path / "full.json").write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
+    got = run_stub(SCRIPT, tmp_path, [phone("full", "large", ok("full.json"), now=clock(doc))])
+    problems = drawn_problems(doc, "large", got["full"])
+    assert not problems, failed(problems)
+    assert "+2 more" in last(got["full"])["texts"]
 
 
 @pytest.mark.parametrize("family", FAMILIES)
