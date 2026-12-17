@@ -773,6 +773,27 @@ def test_every_document_is_drawn_in_every_size(
     assert not problems, failed(problems)
 
 
+THEME_BACKGROUND = 'const BACKGROUND = "theme";'
+
+
+def test_a_clear_background_is_clear_in_every_size_over_any_theme(
+    docs: dict[str, dict[str, Any]], tmp_path: Path
+) -> None:
+    """``BACKGROUND = "clear"``: no colour of the script's, a theme's own included, so iOS 26
+    draws its glass under the widget (tried on a phone 17.12)."""
+    source = SCRIPT.read_text(encoding="utf-8")
+    assert source.count(THEME_BACKGROUND) == 1, "the script no longer sets BACKGROUND in one line"
+    script = tmp_path / "clear.js"
+    clear = source.replace(THEME_BACKGROUND, 'const BACKGROUND = "clear";')
+    script.write_text(clear, encoding="utf-8")
+    doc = docs[DEMO_FILE]
+    (tmp_path / DEMO_FILE).write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
+    runs = [phone(f"clear/{f}", f, ok(DEMO_FILE), now=clock(doc)) for f in FAMILIES]
+    got = run_stub(script, tmp_path, runs)
+    backgrounds = {f: last(got[f"clear/{f}"])["widget"]["background"] for f in FAMILIES}
+    assert backgrounds == dict.fromkeys(FAMILIES, "#00000000")
+
+
 @pytest.mark.parametrize("family", FAMILIES)
 def test_a_failed_request_draws_the_cache_as_stale(
     reports: dict[str, Any], docs: dict[str, dict[str, Any]], family: str
