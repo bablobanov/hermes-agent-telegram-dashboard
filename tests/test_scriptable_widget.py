@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -54,8 +55,9 @@ if __name__ == "__main__":
 
 import pytest  # noqa: E402
 
-from telegram_dashboard import feed, palettes, states  # noqa: E402
+from telegram_dashboard import feed, palettes, render, states  # noqa: E402
 from telegram_dashboard.schema import CapacitySummary, QuotaMetric, QuotaWindow  # noqa: E402
+from telegram_dashboard.timeparse import parse_timestamp  # noqa: E402
 
 SCRIPT = ROOT / "widgets" / "scriptable" / "hermes-dashboard.js"
 STUB = ROOT / "tests" / "scriptable_stub.mjs"
@@ -81,7 +83,13 @@ FAMILIES = ("small", "medium", "large")
 # What the script gives each size: lines of "Needs attention", rows of limits (the last row of a
 # cut list says how many more; the small one shows its first row only).
 ATTENTION = {"small": 0, "medium": 2, "large": 3}
-ROWS = {"small": 1, "medium": 4, "large": 10}
+ROWS = {"small": 1, "medium": 4, "large": 8}
+# The screen's lines the large widget takes from the feed's text: what works, what was not checked.
+SCREEN_LINES = ("✓", "❔")  # the marks only: the screen puts a no-break space after ✓
+# Large draws its blocks' titles with this many lines of notes, screen and rows or fewer.
+ROOMY_LINES = 9
+LARGE_TITLES = ("🧠 Limits used",)
+ATTENTION_TITLE = "🛠 Needs attention"
 STALE = "⚠ stale"
 STALE_MINUTES = 25
 # The feed's mark for "unknown": what a stale document's mark is drawn as (no green for old data).
@@ -91,8 +99,8 @@ SOME_DAY = "2026-12-15T09:00:00+00:00"
 # Where a redirect of the feed's address leads: a login page of another host.
 ELSEWHERE = "https://login.example/sign-in"
 REFRESH_MS = 5 * 60 * 1000
-# ``telegram`` has no colours of its own: the widget is white or black with the system.
-SYSTEM_BG = "dynamic(#ffffff,#000000)"
+# ``telegram`` has no colours of its own: the widget is white, or the grey of iOS's own widgets.
+SYSTEM_BG = "dynamic(#ffffff,#1c1c1e)"
 # The screen's words for a cron state without counts.
 CRON_WORDS = {
     "unknown": "no data",
@@ -652,14 +660,120 @@ def hermes_line(doc: dict[str, Any]) -> str | None:
     return f"{line} · {hermes['latest']} available" if behind > 0 and hermes["latest"] else line
 
 
-def cron_line(doc: dict[str, Any]) -> str | None:
+def cron_line(doc: dict[str, Any], paused: bool = False) -> str | None:
+    """The footer's cron words; ``paused`` (large) counts the paused jobs too."""
     cron = doc["cron"]
     if cron is None:
         return None
     if cron["state"] in CRON_WORDS:
         return f"Cron {CRON_WORDS[cron['state']]}"
-    line = f"Cron {cron['active'] or 0} active"
-    return f"{line} · {cron['failing']} failing" if cron["failing"] else line
+    parts = [f"Cron {cron['active'] or 0} active"]
+    if paused and (cron["paused"] or 0) > 0:
+        parts.append(f"{cron['paused']} paused")
+    if cron["failing"]:
+        parts.append(f"{cron['failing']} failing")
+    return " · ".join(parts)
+
+
+def reset_words(moment: str | None, now_ms: int) -> str:
+    """A window's time to its reset from the phone's clock, worded as the screen words it
+    (``render._duration_words``); ``""`` without a reset."""
+    at = parse_timestamp(moment) if moment else None
+    if at is None:
+        return ""
+    minutes = max(0, math.ceil((at.timestamp() * 1000 - now_ms) / 60_000))
+    return render._duration_words(minutes)
+
+
+def large_problems(doc: dict[str, Any], run: dict[str, Any]) -> list[str]:
+    """What the large widget draws beyond medium: the screen's lines of what works and what was
+    not checked (from the text), and each shown window's time to its reset."""
+    texts, lines = run["texts"], doc["text"].split("\n")
+    screen = [next((line for line in lines if line.startswith(s)), None) for s in SCREEN_LINES]
+    problems = [f"no screen line {line!r}" for line in screen if line and line not in texts]
+    shown, _ = shown_rows(doc, "large")
+    numbered = [r.window for r in shown if r.window and r.window["used_percent"] is not None]
+    resets = [reset_words(w["resets_at"], run["started_ms"]) for w in numbered]
+    problems += [f"no reset {words!r}" for words in resets if words and words not in texts]
+    spacious = roomy(doc, STALE in texts)
+    if spacious:
+        problems += [f"no title {title!r}" for title in LARGE_TITLES if title not in texts]
+    else:
+        problems += [f"title {title!r} drawn" for title in LARGE_TITLES if title in texts]
+    if (ATTENTION_TITLE in texts) != (spacious and bool(doc["attention"])):
+        problems.append(f"attention title drawn: {ATTENTION_TITLE in texts}")
+    words = [r.value for r in shown if r.window is None or r.window["used_percent"] is None]
+    problems += [f"words {text!r} in a column" for text in words if in_column(run["widget"], text)]
+    return problems
+
+
+def roomy(doc: dict[str, Any], stale: bool = False) -> bool:
+    """Large with ``ROOMY_LINES`` lines of notes, screen, rows and the stale line or fewer: the
+    blocks' titles (the limits' always, the attention's when there are notes) and bigger type."""
+    lines = doc["text"].split("\n")
+    screen = [s for s in SCREEN_LINES if any(line.startswith(s) for line in lines)]
+    notes = doc["attention"][: ATTENTION["large"]]
+    shown = min(len(rows(doc)), ROWS["large"])
+    return len(notes) + len(screen) + shown + int(stale) <= ROOMY_LINES
+
+
+def in_column(node: dict[str, Any], text: str, bounded: bool = False) -> bool:
+    """Whether ``text`` is drawn anywhere inside a stack of a fixed width (a column of large's
+    rows, or a stack within one), where words longer than a share are cut; every match counts."""
+    size = node.get("size")
+    bounded = bounded or bool(node["type"] == "stack" and size and size[0] > 0)
+    for child in node.get("children", []):
+        if child["type"] == "text":
+            if child["text"] == text and bounded:
+                return True
+        elif in_column(child, text, bounded):
+            return True
+    return False
+
+
+# The large widget of a 6.1" iPhone (338 by 354 points) less the script's padding (14 and 12 a
+# side), and how the budget counts: a line as 1.2 of its type (the system font's line is about
+# 1.19 of it), a flexible spacer as 8, the default spacing of iOS's stacks, so at least that.
+LARGE_INSIDE = (310, 330)
+LINE_HEIGHT = 1.2
+FLEXIBLE = 8
+
+
+def type_size(node: dict[str, Any]) -> float:
+    match = re.search(r"\(([\d.]+)\)", node["font"] or "")
+    assert match, f"a text without a size of type: {node}"
+    return float(match.group(1))
+
+
+def height(node: dict[str, Any], across: bool = False) -> float:
+    """The height ``node`` takes by the budget; ``across``: in a horizontal stack, where a spacer
+    takes width, not height."""
+    if node["type"] in ("text", "date"):
+        return LINE_HEIGHT * type_size(node)
+    if node["type"] == "spacer":
+        return 0 if across else (FLEXIBLE if node["length"] is None else node["length"])
+    size = node.get("size")
+    if size and size[1] > 0:
+        return size[1]
+    children = node["children"]
+    if node["type"] == "stack" and node["layout"] == "h":
+        return max((height(child, across=True) for child in children), default=0)
+    gaps = (node["spacing"] or 0) * max(len(children) - 1, 0)
+    return sum(height(child) for child in children) + gaps
+
+
+def row_width(row: dict[str, Any]) -> float | None:
+    """The width of a row of fixed parts (stacks of a fixed width, spacers) with its gaps;
+    ``None`` for a row with a part of no fixed width (a text that takes what is left)."""
+    parts = []
+    for child in row["children"]:
+        if child["type"] == "spacer":
+            parts.append(FLEXIBLE if child["length"] is None else child["length"])
+        elif child["type"] == "stack" and child["size"] and child["size"][0] > 0:
+            parts.append(child["size"][0])
+        else:
+            return None
+    return sum(parts) + (row["spacing"] or 0) * max(len(parts) - 1, 0)
 
 
 def drawn_problems(
@@ -691,8 +805,10 @@ def drawn_problems(
         problems.append(f"rows {[t for t in texts if t in names]}, want {[r.name for r in shown]}")
     if more and f"+{more} more" not in texts:
         problems.append(f"no '+{more} more'")
-    footer = [hermes_line(doc), cron_line(doc)] if family != "small" else []
+    footer = [hermes_line(doc), cron_line(doc, family == "large")] if family != "small" else []
     problems += [f"no {line!r}" for line in footer if line is not None and line not in texts]
+    if family == "large":
+        problems += large_problems(doc, run)
     at = doc["collected_at"]
     beside = stale_dates(widget)
     dates = [(date["date_ms"], date["style"]) for date in run["dates"] if date not in beside]
@@ -770,6 +886,102 @@ def test_every_document_is_drawn_in_every_size(
         if STALE in last(report)["texts"]:
             found.append("a fresh document marked stale")
         problems += [f"{name}: {problem}" for problem in found]
+    assert not problems, failed(problems)
+
+
+THEME_BACKGROUND = 'const BACKGROUND = "theme";'
+
+
+def test_a_clear_background_is_clear_in_every_size_over_any_theme(
+    docs: dict[str, dict[str, Any]], tmp_path: Path
+) -> None:
+    """``BACKGROUND = "clear"``: no colour of the script's, a theme's own included, so iOS 26
+    draws its glass under the widget (tried on a phone 17.12)."""
+    source = SCRIPT.read_text(encoding="utf-8")
+    assert source.count(THEME_BACKGROUND) == 1, "the script no longer sets BACKGROUND in one line"
+    script = tmp_path / "clear.js"
+    clear = source.replace(THEME_BACKGROUND, 'const BACKGROUND = "clear";')
+    script.write_text(clear, encoding="utf-8")
+    doc = docs[DEMO_FILE]
+    (tmp_path / DEMO_FILE).write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
+    runs = [phone(f"clear/{f}", f, ok(DEMO_FILE), now=clock(doc)) for f in FAMILIES]
+    got = run_stub(script, tmp_path, runs)
+    backgrounds = {f: last(got[f"clear/{f}"])["widget"]["background"] for f in FAMILIES}
+    assert backgrounds == dict.fromkeys(FAMILIES, "#00000000")
+
+
+WORKS_LINE = "✓\xa0Gateway ✓\xa0Telegram ✓\xa0Backup ✓\xa0Drift ✓\xa0Cron"
+UNCHECKED_LINE = "❔ Not checked: Grok limits (unavailable)"
+
+
+def large_doc(base: dict[str, Any], notes: int, screen: int, windows: int) -> dict[str, Any]:
+    """``base`` with ``notes`` lines of attention, the first ``screen`` of the screen's two lines
+    (what works, what was not checked) and ``windows`` numbered windows, one per provider."""
+    window = next(w for limit in base["limits"] for w in limit["windows"] if w["resets_at"])
+    limits = [
+        {"provider": f"P{i}", "state": None, "windows": [{**window, "label": f"w{i}"}]}
+        for i in range(windows)
+    ]
+    kept = [line for line in base["text"].split("\n") if not line.startswith(SCREEN_LINES)]
+    text = "\n".join([kept[0], *[WORKS_LINE, UNCHECKED_LINE][:screen], *kept[1:]])
+    attention = [f"note {i}" for i in range(notes)]
+    return {**base, "attention": attention, "limits": limits, "text": text}
+
+
+def test_large_fits_a_6_1_inch_iphone_fresh_and_stale_roomy_and_full(
+    docs: dict[str, dict[str, Any]], tmp_path: Path
+) -> None:
+    """Codex 17.12: every mix of notes (0-3), screen lines (0-2) and windows (0-9; nine is full:
+    seven rows and ``+2 more``), fresh and from the cache with ``⚠ stale``: all drawn, the height
+    within the budget of a 6.1" iPhone's large widget and every row of fixed parts within its
+    width (no demo state is that full). The budget checks the parts a row holds, not what a bar
+    holds inside: there the fill is left-aligned and the track clips it."""
+    cases, runs = {}, []
+    for notes in range(4):
+        for screen in range(3):
+            for windows in range(10):
+                name = f"n{notes}-s{screen}-w{windows}"
+                doc = large_doc(docs[DEMO_FILE], notes, screen, windows)
+                (tmp_path / name).write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
+                cases[name] = doc
+                at = clock(doc)
+                runs.append(phone(f"fresh/{name}", "large", ok(name), now=at))
+                stale = {"times": 2, "minutes_between": STALE_MINUTES, "now": at}
+                runs.append(phone(f"stale/{name}", "large", ok(name), OFFLINE, **stale))
+    got, problems = run_stub(SCRIPT, tmp_path, runs), []
+    for run_name, report in got.items():
+        doc = cases[run_name.partition("/")[2]]
+        old = run_name.startswith("stale/") and is_old(doc, STALE_MINUTES)
+        found = drawn_problems(doc, "large", report, old)
+        widget = last(report)["widget"]
+        if height(widget) > LARGE_INSIDE[1]:
+            found.append(f"height {height(widget):.1f} > {LARGE_INSIDE[1]}")
+        widths = [row_width(child) for child in widget["children"] if child["type"] == "stack"]
+        found += [f"row width {w} > {LARGE_INSIDE[0]}" for w in widths if w and w > LARGE_INSIDE[0]]
+        problems += [f"{run_name}: {problem}" for problem in found]
+    assert not problems, failed(problems)
+    assert "+2 more" in last(got["fresh/n3-s2-w9"])["texts"]
+
+
+def test_large_gives_words_the_row_not_a_column(
+    docs: dict[str, dict[str, Any]], tmp_path: Path
+) -> None:
+    """Codex 17.12: a provider's words (``⚠ login expired``) and a window's words without a
+    number are drawn across the row, not in the share's column of 52 points where they are cut."""
+    base = docs[DEMO_FILE]
+    window = next(w for limit in base["limits"] for w in limit["windows"] if w["resets_at"])
+    unnumbered = {**window, "label": "w", "used_percent": None, "note": "not observed"}
+    limits = [
+        {"provider": "Gone", "state": "⚠ login expired", "windows": []},
+        {"provider": "Odd", "state": None, "windows": [unnumbered]},
+    ]
+    doc = {**base, "limits": limits}
+    (tmp_path / "words.json").write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
+    got = run_stub(SCRIPT, tmp_path, [phone("words", "large", ok("words.json"), now=clock(doc))])
+    widget = last(got["words"])["widget"]
+    problems = drawn_problems(doc, "large", got["words"])
+    words = ("⚠ login expired", "not observed")
+    problems += [f"{text!r} in a column" for text in words if in_column(widget, text)]
     assert not problems, failed(problems)
 
 
