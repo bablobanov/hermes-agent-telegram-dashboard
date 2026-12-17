@@ -35,14 +35,18 @@ const CONTRACT = 1; // the version of the feed this script reads
 const REFRESH_MINUTES = 5;
 const OLD_PERIODS = 2; // data older than this many of the feed's periods is stale
 const MUTED_MARK = "⚪"; // the feed's mark for "unknown": stale data shows no green
-// What each size has room for: lines of "Needs attention", rows of limits, the bar's width.
+// What each size has room for: lines of "Needs attention", rows of limits, the bar's width and
+// height, the width of a row's name; and its type: the headline, a row, a note (attention, the
+// age, the footer), the space between lines. Large is twice as tall as medium: bigger type and
+// more air, ten rows and three notes still fit.
 const LAYOUT = {
-  small: { attention: 0, rows: 1, bar: 110 },
-  medium: { attention: 2, rows: 4, bar: 150 },
-  large: { attention: 3, rows: 10, bar: 150 },
+  small: { attention: 0, rows: 1, bar: 110, height: 6, name: 92, head: 15, row: 12, note: 11, gap: 2 },
+  medium: { attention: 2, rows: 4, bar: 150, height: 6, name: 92, head: 15, row: 12, note: 11, gap: 2 },
+  large: { attention: 3, rows: 10, bar: 140, height: 8, name: 112, head: 18, row: 14, note: 13, gap: 5 },
 };
-const BAR_HEIGHT = 6;
-const NAME_WIDTH = 92;
+// The widget's background: "theme" is the theme's (for "telegram", which has no colours of its
+// own, the grey of iOS's own widgets); "clear" is none of ours, what shows is iOS's.
+const BACKGROUND = "theme";
 // The screen's words for a cron state without counts.
 const CRON_WORDS = {
   unknown: "no data", unsupported: "not observed",
@@ -207,27 +211,29 @@ function familyOf() {
 function drawFeed(doc, family, stale) {
   const colors = paletteOf(doc.theme);
   const small = family === "small";
+  const size = LAYOUT[family];
   const widget = newWidget(colors);
+  widget.spacing = size.gap;
   const head = widget.addStack();
   head.centerAlignContent();
   const mark = stale && stale.old ? MUTED_MARK : doc.mark;
-  addLine(head, `${mark} ${doc.headline}`, colors.ink, 15, true);
+  addLine(head, `${mark} ${doc.headline}`, colors.ink, size.head, true);
   head.addSpacer(null);
-  if (!small) addAge(head, doc.collected_at, colors.mut);
+  if (!small) addAge(head, doc.collected_at, colors.mut, size.note);
   if (stale) addStale(widget, stale, colors);
-  for (const line of doc.attention.slice(0, LAYOUT[family].attention)) {
-    addLine(widget, line, colors.warn, 11);
+  for (const line of doc.attention.slice(0, size.attention)) {
+    addLine(widget, line, colors.warn, size.note);
   }
-  widget.addSpacer(small ? null : 4);
+  // Large has room to spare: the rows sit in the middle, between the notes and the footer.
+  widget.addSpacer(small || family === "large" ? null : 4);
   const rows = rowsOf(doc);
-  const room = LAYOUT[family].rows;
-  const cut = !small && rows.length > room; // the last row then says how many more
-  const shown = pickRows(rows, cut ? room - 1 : room);
+  const cut = !small && rows.length > size.rows; // the last row then says how many more
+  const shown = pickRows(rows, cut ? size.rows - 1 : size.rows);
   for (const row of shown) addRow(widget, row, colors, family);
-  if (cut) addLine(widget, `+${rows.length - shown.length} more`, colors.mut, 11);
+  if (cut) addLine(widget, `+${rows.length - shown.length} more`, colors.mut, size.note);
   widget.addSpacer(null);
-  if (small) addAge(widget, doc.collected_at, colors.mut);
-  else addFooter(widget, doc, colors);
+  if (small) addAge(widget, doc.collected_at, colors.mut, size.note);
+  else addFooter(widget, doc, colors, size.note);
   return widget;
 }
 
@@ -252,7 +258,7 @@ function drawNoData(reason, family) {
 
 function newWidget(colors) {
   const widget = new ListWidget();
-  widget.backgroundColor = colors.bg;
+  widget.backgroundColor = BACKGROUND === "clear" ? Color.clear() : colors.bg;
   widget.setPadding(12, 14, 12, 14);
   widget.spacing = 2;
   return widget;
@@ -270,7 +276,7 @@ function systemColors() {
   const pair = (light, dark, a) => Color.dynamic(new Color(light, a), new Color(dark, a));
   const ink = Color.dynamic(Color.black(), Color.white());
   const bar = pair("#007aff", "#0a84ff", 1);
-  const bg = Color.dynamic(Color.white(), Color.black());
+  const bg = Color.dynamic(Color.white(), new Color("#1c1c1e"));
   const [mut, trk] = [pair("#000000", "#ffffff", 0.65), pair("#000000", "#ffffff", 0.12)];
   const [warn, crit] = [pair("#996c0f", "#ecbf62", 1), pair("#973033", "#ea8386", 1)];
   return { bg, ink, val: ink, mut, trk, warn, crit, bar, bar2: bar };
@@ -289,10 +295,10 @@ function addLine(parent, text, color, size, bold) {
 }
 
 // A moment relative to now ("12 minutes"), which iOS keeps current; nothing without a moment.
-function addAge(parent, moment, color) {
+function addAge(parent, moment, color, size = 11) {
   const at = moment ? new Date(moment) : null;
   if (!at || Number.isNaN(at.getTime())) return;
-  style(parent.addDate(at), color, 11).applyRelativeStyle();
+  style(parent.addDate(at), color, size).applyRelativeStyle();
 }
 
 // A row per window with its share, or per provider with its words ("login expired"). A window
@@ -328,35 +334,37 @@ function pickRows(rows, room) {
 // Every row holds a flexible spacer, so it is as wide as the widget and starts at its left.
 function addRow(parent, row, colors, family) {
   const small = family === "small";
+  const size = LAYOUT[family];
   const numbered = row.percent !== null;
   const line = parent.addStack();
   line.centerAlignContent();
   line.spacing = 6;
   const name = line.addStack();
-  if (!small) name.size = new Size(NAME_WIDTH, 0);
-  addLine(name, row.name, colors.ink, 12);
+  if (!small) name.size = new Size(size.name, 0);
+  addLine(name, row.name, colors.ink, size.row);
   name.addSpacer(null);
-  if (numbered && !small) addBar(line, row, colors, LAYOUT[family].bar);
+  if (numbered && !small) addBar(line, row, colors, size);
   line.addSpacer(null);
   const value = numbered ? `${row.level > 0 ? "⚠ " : ""}${row.percent}%` : row.words;
-  addLine(line, value, levelColor(row, colors), 12, numbered);
+  addLine(line, value, levelColor(row, colors), size.row, numbered);
   if (!numbered || !small) return;
   const under = parent.addStack();
-  addBar(under, row, colors, LAYOUT.small.bar);
+  addBar(under, row, colors, size);
   under.addSpacer(null);
 }
 
-// A bar: a track of a fixed width holding a fill whose width is the share.
-function addBar(parent, row, colors, width) {
+// A bar: a track of the size's width and height holding a fill whose width is the share.
+function addBar(parent, row, colors, size) {
+  const { bar: width, height } = size;
   const track = parent.addStack();
-  track.size = new Size(width, BAR_HEIGHT);
-  track.cornerRadius = BAR_HEIGHT / 2;
+  track.size = new Size(width, height);
+  track.cornerRadius = height / 2;
   track.backgroundColor = colors.trk;
   const fill = Math.round((width * Math.min(Math.max(row.percent, 0), 100)) / 100);
   if (fill < 1) return; // a width of 0 would let the stack choose its own
   const bar = track.addStack();
-  bar.size = new Size(fill, BAR_HEIGHT);
-  bar.cornerRadius = BAR_HEIGHT / 2;
+  bar.size = new Size(fill, height);
+  bar.cornerRadius = height / 2;
   const gradient = new LinearGradient();
   const level = levelColor(row, colors); // one colour for a problem, the theme's bar else
   gradient.colors = row.level > 0 ? [level, level] : [colors.bar, colors.bar2];
@@ -375,7 +383,7 @@ function levelColor(row, colors) {
 }
 
 // "Hermes 0.21.3 · 0.21.5 available" on the left, "Cron 27 active · 1 failing" on the right.
-function addFooter(widget, doc, colors) {
+function addFooter(widget, doc, colors, size) {
   const { hermes, cron } = doc;
   const known = hermes && (hermes.running || hermes.latest);
   if (!known && !cron) return;
@@ -383,10 +391,10 @@ function addFooter(widget, doc, colors) {
   if (known) {
     const running = hermes.running ? `Hermes ${hermes.running}` : "Hermes";
     const update = hermes.behind > 0 && hermes.latest ? ` · ${hermes.latest} available` : "";
-    addLine(line, running + update, colors.mut, 11);
+    addLine(line, running + update, colors.mut, size);
   }
   line.addSpacer(null);
-  if (cron) addLine(line, cronText(cron), cron.state === "ok" ? colors.mut : colors.warn, 11);
+  if (cron) addLine(line, cronText(cron), cron.state === "ok" ? colors.mut : colors.warn, size);
 }
 
 function cronText(cron) {

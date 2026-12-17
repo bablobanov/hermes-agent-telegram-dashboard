@@ -91,8 +91,8 @@ SOME_DAY = "2026-12-15T09:00:00+00:00"
 # Where a redirect of the feed's address leads: a login page of another host.
 ELSEWHERE = "https://login.example/sign-in"
 REFRESH_MS = 5 * 60 * 1000
-# ``telegram`` has no colours of its own: the widget is white or black with the system.
-SYSTEM_BG = "dynamic(#ffffff,#000000)"
+# ``telegram`` has no colours of its own: the widget is white, or the grey of iOS's own widgets.
+SYSTEM_BG = "dynamic(#ffffff,#1c1c1e)"
 # The screen's words for a cron state without counts.
 CRON_WORDS = {
     "unknown": "no data",
