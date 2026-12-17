@@ -442,24 +442,48 @@ and a Shape for the background:
 3. Colours by formula ([a colour from a formula](https://docs.kustom.rocks/docs/recipes/shapes/change_color/)):
    the text `$wg(gv(feed), json, ".theme.colors.ink")$`, and a rectangle Shape behind it
    `$wg(gv(feed), json, ".theme.colors.bg")$`
+4. A refresh at a touch: on the root's Touch tab add the action `Kustom Action` →
+   `Force RSS/Text/Web Update`. A touch on the widget loads the feed again and redraws it
 
 With the `telegram` theme `colors` is `null` and these two formulas have nothing to read: set a
 palette theme (`midnight`, `ember`, `mono` or `neon`) for this recipe, or choose the two colours
 by hand. The recipe needs nothing beyond the free app; importing a ready `.kwgt` preset made by
 someone else needs KWGT Pro. The global holds the key, so a preset you export or share carries it.
 
-KWGT refreshes only while Android lets it run: allow it to run in the background and take it out
-of battery optimization
+The key is in the address, so keep it from showing. The editor previews what a formula gives, the
+address included: a screenshot of the editor carries the key. A flow's web download has
+"Ignore SSL errors" and "Ignore HTTP Errors": leave both off, or a forged certificate gets the
+key and an error page takes the screen's place.
+
+KWGT refreshes by itself only while Android lets it run: allow it to run in the background and
+take it out of battery optimization
 ([widget not updating](https://docs.kustom.rocks/docs/common_issues/widget_not_udpating/)). Phones
 that stop background apps harder, Xiaomi's MIUI and HyperOS among them, may stop the refresh
-until their own limits for the app are lifted.
+until their own limits for the app are lifted, and may not let it run even then: on a Xiaomi with
+HyperOS (December 2026), with no battery limits and autostart allowed, the widget did not refresh
+by itself, neither through `wg` nor through a flow on a cron, while a touch (step 4) refreshed it
+every time. There a touch is the refresh, and the battery limits can stay as they were.
 
 ### iPhone (Scriptable)
 
 [Scriptable](https://scriptable.app) runs
 [`widgets/scriptable/hermes-dashboard.js`](../../widgets/scriptable/hermes-dashboard.js), which
 draws the screen in the small, medium and large sizes, in the theme's colours (with `telegram`,
-the system's light or dark).
+white in light mode and the grey of iOS's own widgets in dark):
+
+- small: the headline, the loudest limit and the age of the data
+- medium: the headline and the age, two lines of "Needs attention", four rows of limits with
+  their bars (the loudest kept when there are more, and `+N more`), Hermes and cron
+- large, laid out as the Telegram screen: "Needs attention", the line of what works
+  (`✓ Gateway ✓ Telegram …`) and the line of what was not checked (`❔ Not checked: …`),
+  "Limits used" with each limit's time to its reset (`4d11h`, `44m`, counted from the phone's
+  clock as the screen counts it), Hermes and cron with the paused jobs. Up to eight rows; with
+  more than nine lines of notes and rows the titles go and the type gets smaller, so a full
+  screen still fits a 6.1" iPhone
+
+`BACKGROUND` at the top of the script chooses the background: `"theme"` (the default, as above)
+or `"clear"`, no colour of the script's. On iOS 26 `"clear"` shows the system's glass under the
+widget, as iOS's own widgets have it; on earlier iOS it has not been tried.
 
 1. Copy the script into Scriptable, put the address, `https://dashboard.example.com/v1/feed`, in
    `FEED_URL` at the top of the script, and run it once in the app: it asks for the key and keeps
@@ -469,7 +493,12 @@ the system's light or dark).
    no address to keep a key for, asks for nothing and shows `⚠ No data` and `no feed URL`
 2. Add a Scriptable widget, choose the script, and put the same address in its Parameter (or
    leave the Parameter empty: `FEED_URL` serves). The script refuses an address that is not
-   `https`
+   `https`. Never put an address with `?key=` there: the Parameter is kept in plain text
+3. "When Interacting": `Run Script` opens the app on fresh data at a touch
+
+Scriptable lists only `.js` files in its folder (iCloud Drive or On My iPhone, `Scriptable`). A
+script saved there from a messenger may arrive as `hermes-dashboard.json`: show the extensions in
+Files (the view options, "Show All Extensions") and rename it to `hermes-dashboard.js`.
 
 The key is kept per address, and so is the cache: the Keychain entry is
 `hermes-dashboard-feed-key-` and the SHA-256 of the address's origin and path, without the query,
