@@ -466,7 +466,7 @@ function addBar(parent, row, colors, size) {
   gradient.startPoint = new Point(0, 0.5);
   gradient.endPoint = new Point(1, 0.5);
   bar.backgroundGradient = gradient;
-  track.addSpacer(null);
+  if (fill < width) track.addSpacer(null); // a full bar leaves no room for one
 }
 
 // Crit for level 2, warn for level 1, else the value's colour (the words' for a row of words).

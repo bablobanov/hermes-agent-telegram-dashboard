@@ -717,14 +717,16 @@ def roomy(doc: dict[str, Any], stale: bool = False) -> bool:
     return len(notes) + len(screen) + shown + int(stale) <= ROOMY_LINES
 
 
-def in_column(node: dict[str, Any], text: str) -> bool:
-    """Whether ``text`` is drawn in a stack of a fixed width (a column of large's rows), where
-    words longer than a share are cut."""
+def in_column(node: dict[str, Any], text: str, bounded: bool = False) -> bool:
+    """Whether ``text`` is drawn anywhere inside a stack of a fixed width (a column of large's
+    rows, or a stack within one), where words longer than a share are cut; every match counts."""
+    size = node.get("size")
+    bounded = bounded or bool(node["type"] == "stack" and size and size[0] > 0)
     for child in node.get("children", []):
-        if child["type"] == "text" and child["text"] == text:
-            size = node.get("size")
-            return bool(size and size[0] > 0)
-        if child["type"] != "text" and in_column(child, text):
+        if child["type"] == "text":
+            if child["text"] == text and bounded:
+                return True
+        elif in_column(child, text, bounded):
             return True
     return False
 
@@ -929,15 +931,15 @@ def large_doc(base: dict[str, Any], notes: int, screen: int, windows: int) -> di
 def test_large_fits_a_6_1_inch_iphone_fresh_and_stale_roomy_and_full(
     docs: dict[str, dict[str, Any]], tmp_path: Path
 ) -> None:
-    """Codex 17.12: every mix of notes (0-3) and screen lines (0-2), with as many windows as
-    roomy takes beside the stale line and with nine (full: no titles, seven rows and ``+2 more``),
-    fresh and from the cache with ``⚠ stale``: all drawn, the height within the budget of a 6.1"
-    iPhone's large widget and every row of fixed parts within its width (no demo state is that
-    full)."""
+    """Codex 17.12: every mix of notes (0-3), screen lines (0-2) and windows (0-9; nine is full:
+    seven rows and ``+2 more``), fresh and from the cache with ``⚠ stale``: all drawn, the height
+    within the budget of a 6.1" iPhone's large widget and every row of fixed parts within its
+    width (no demo state is that full). The budget checks the parts a row holds, not what a bar
+    holds inside: there the fill is left-aligned and the track clips it."""
     cases, runs = {}, []
     for notes in range(4):
         for screen in range(3):
-            for windows in {max(1, ROOMY_LINES - 1 - notes - screen), 9}:
+            for windows in range(10):
                 name = f"n{notes}-s{screen}-w{windows}"
                 doc = large_doc(docs[DEMO_FILE], notes, screen, windows)
                 (tmp_path / name).write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
