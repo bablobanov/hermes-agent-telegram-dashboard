@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -54,8 +55,9 @@ if __name__ == "__main__":
 
 import pytest  # noqa: E402
 
-from telegram_dashboard import feed, palettes, states  # noqa: E402
+from telegram_dashboard import feed, palettes, render, states  # noqa: E402
 from telegram_dashboard.schema import CapacitySummary, QuotaMetric, QuotaWindow  # noqa: E402
+from telegram_dashboard.timeparse import parse_timestamp  # noqa: E402
 
 SCRIPT = ROOT / "widgets" / "scriptable" / "hermes-dashboard.js"
 STUB = ROOT / "tests" / "scriptable_stub.mjs"
@@ -81,7 +83,9 @@ FAMILIES = ("small", "medium", "large")
 # What the script gives each size: lines of "Needs attention", rows of limits (the last row of a
 # cut list says how many more; the small one shows its first row only).
 ATTENTION = {"small": 0, "medium": 2, "large": 3}
-ROWS = {"small": 1, "medium": 4, "large": 10}
+ROWS = {"small": 1, "medium": 4, "large": 8}
+# The screen's lines the large widget takes from the feed's text: what works, what was not checked.
+SCREEN_LINES = ("✓", "❔")  # the marks only: the screen puts a no-break space after ✓
 STALE = "⚠ stale"
 STALE_MINUTES = 25
 # The feed's mark for "unknown": what a stale document's mark is drawn as (no green for old data).
@@ -652,14 +656,41 @@ def hermes_line(doc: dict[str, Any]) -> str | None:
     return f"{line} · {hermes['latest']} available" if behind > 0 and hermes["latest"] else line
 
 
-def cron_line(doc: dict[str, Any]) -> str | None:
+def cron_line(doc: dict[str, Any], paused: bool = False) -> str | None:
+    """The footer's cron words; ``paused`` (large) counts the paused jobs too."""
     cron = doc["cron"]
     if cron is None:
         return None
     if cron["state"] in CRON_WORDS:
         return f"Cron {CRON_WORDS[cron['state']]}"
-    line = f"Cron {cron['active'] or 0} active"
-    return f"{line} · {cron['failing']} failing" if cron["failing"] else line
+    parts = [f"Cron {cron['active'] or 0} active"]
+    if paused and (cron["paused"] or 0) > 0:
+        parts.append(f"{cron['paused']} paused")
+    if cron["failing"]:
+        parts.append(f"{cron['failing']} failing")
+    return " · ".join(parts)
+
+
+def reset_words(moment: str | None, now_ms: int) -> str:
+    """A window's time to its reset from the phone's clock, worded as the screen words it
+    (``render._duration_words``); ``""`` without a reset."""
+    at = parse_timestamp(moment) if moment else None
+    if at is None:
+        return ""
+    minutes = max(0, math.ceil((at.timestamp() * 1000 - now_ms) / 60_000))
+    return render._duration_words(minutes)
+
+
+def large_problems(doc: dict[str, Any], run: dict[str, Any]) -> list[str]:
+    """What the large widget draws beyond medium: the screen's lines of what works and what was
+    not checked (from the text), and each shown window's time to its reset."""
+    texts, lines = run["texts"], doc["text"].split("\n")
+    screen = [next((line for line in lines if line.startswith(s)), None) for s in SCREEN_LINES]
+    problems = [f"no screen line {line!r}" for line in screen if line and line not in texts]
+    shown, _ = shown_rows(doc, "large")
+    resets = [reset_words(r.window["resets_at"], run["started_ms"]) for r in shown if r.window]
+    problems += [f"no reset {words!r}" for words in resets if words and words not in texts]
+    return problems
 
 
 def drawn_problems(
@@ -691,8 +722,10 @@ def drawn_problems(
         problems.append(f"rows {[t for t in texts if t in names]}, want {[r.name for r in shown]}")
     if more and f"+{more} more" not in texts:
         problems.append(f"no '+{more} more'")
-    footer = [hermes_line(doc), cron_line(doc)] if family != "small" else []
+    footer = [hermes_line(doc), cron_line(doc, family == "large")] if family != "small" else []
     problems += [f"no {line!r}" for line in footer if line is not None and line not in texts]
+    if family == "large":
+        problems += large_problems(doc, run)
     at = doc["collected_at"]
     beside = stale_dates(widget)
     dates = [(date["date_ms"], date["style"]) for date in run["dates"] if date not in beside]

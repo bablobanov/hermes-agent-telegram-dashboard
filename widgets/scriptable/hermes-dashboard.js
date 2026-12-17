@@ -37,13 +37,23 @@ const OLD_PERIODS = 2; // data older than this many of the feed's periods is sta
 const MUTED_MARK = "⚪"; // the feed's mark for "unknown": stale data shows no green
 // What each size has room for: lines of "Needs attention", rows of limits, the bar's width and
 // height, the width of a row's name; and its type: the headline, a row, a note (attention, the
-// age, the footer), the space between lines. Large is twice as tall as medium: bigger type and
-// more air, ten rows and three notes still fit.
+// age, the footer), the space between lines. Large is twice as tall as medium and draws more,
+// as the Telegram screen does: what works, what was not checked, each limit's time to its reset
+// (in columns of their own: `value`, `reset`) and the paused jobs; its eight rows, three notes
+// and two lines of the screen fit the large widget of a 6.1" phone (310 by 330 points inside).
 const LAYOUT = {
   small: { attention: 0, rows: 1, bar: 110, height: 6, name: 92, head: 15, row: 12, note: 11, gap: 2 },
   medium: { attention: 2, rows: 4, bar: 150, height: 6, name: 92, head: 15, row: 12, note: 11, gap: 2 },
-  large: { attention: 3, rows: 10, bar: 140, height: 8, name: 112, head: 18, row: 14, note: 13, gap: 5 },
+  large: {
+    attention: 3, rows: 8, bar: 92, height: 8, name: 96, value: 52, reset: 46,
+    head: 18, row: 14, note: 13, gap: 4,
+  },
 };
+// The screen's lines the feed has no fields for, taken from its text as the screen words them
+// (large only): what works ("✓ Gateway ✓ Telegram …") and what was not checked ("❔ …"),
+// the first line that starts with each mark.
+const SCREEN_LINES = ["✓", "❔"]; // the marks only: the screen puts a no-break space after ✓
+const MINUTES_PER_DAY = 24 * 60;
 // The widget's background: "theme" is the theme's (for "telegram", which has no colours of its
 // own, the grey of iOS's own widgets); "clear" is none of ours, what shows is iOS's.
 const BACKGROUND = "theme";
@@ -224,8 +234,10 @@ function drawFeed(doc, family, stale) {
   for (const line of doc.attention.slice(0, size.attention)) {
     addLine(widget, line, colors.warn, size.note);
   }
+  const large = family === "large";
+  if (large) for (const line of screenLines(doc)) addLine(widget, line, colors.mut, size.note);
   // Large has room to spare: the rows sit in the middle, between the notes and the footer.
-  widget.addSpacer(small || family === "large" ? null : 4);
+  widget.addSpacer(small || large ? null : 4);
   const rows = rowsOf(doc);
   const cut = !small && rows.length > size.rows; // the last row then says how many more
   const shown = pickRows(rows, cut ? size.rows - 1 : size.rows);
@@ -233,8 +245,14 @@ function drawFeed(doc, family, stale) {
   if (cut) addLine(widget, `+${rows.length - shown.length} more`, colors.mut, size.note);
   widget.addSpacer(null);
   if (small) addAge(widget, doc.collected_at, colors.mut, size.note);
-  else addFooter(widget, doc, colors, size.note);
+  else addFooter(widget, doc, colors, family);
   return widget;
+}
+
+// The first line of the screen's text that starts as each of SCREEN_LINES does, in that order.
+function screenLines(doc) {
+  const lines = typeof doc.text === "string" ? doc.text.split("\n") : [];
+  return SCREEN_LINES.map((start) => lines.find((line) => line.startsWith(start))).filter(Boolean);
 }
 
 // "⚠ stale", the failure's class (a 404 is a rotated key, not an outage; never the URL) and
@@ -315,8 +333,26 @@ function rowsOf(doc) {
       percent: window.used_percent,
       words: window.note || "?",
       level: window.level,
+      reset: resetWords(window.resets_at),
     }));
   });
+}
+
+// The time to a reset as the screen words it ("3h34m", "4d3h"), counted from the phone's clock:
+// never earlier than the real one, to the minute under a day and to the hour from a day on, both
+// rounded up; a reset already past is "0m". "" without a reset or with one that cannot be read.
+function resetWords(moment) {
+  const at = moment ? new Date(moment).getTime() : NaN;
+  if (Number.isNaN(at)) return "";
+  const minutes = Math.max(0, Math.ceil((at - Date.now()) / 60000));
+  if (minutes >= MINUTES_PER_DAY) {
+    const hours = Math.ceil(minutes / 60);
+    const [days, rest] = [Math.floor(hours / 24), hours % 24];
+    return rest ? `${days}d${rest}h` : `${days}d`;
+  }
+  const [hours, mins] = [Math.floor(minutes / 60), minutes % 60];
+  if (hours) return mins ? `${hours}h${mins}m` : `${hours}h`;
+  return `${mins}m`;
 }
 
 // The rows that fit: when not all do, the loudest (level, then share, then order) are kept, so a
@@ -346,11 +382,25 @@ function addRow(parent, row, colors, family) {
   if (numbered && !small) addBar(line, row, colors, size);
   line.addSpacer(null);
   const value = numbered ? `${row.level > 0 ? "⚠ " : ""}${row.percent}%` : row.words;
+  if (family === "large") {
+    addCell(line, value, levelColor(row, colors), size.row, numbered, size.value);
+    addCell(line, row.reset, colors.mut, size.note, false, size.reset);
+    return;
+  }
   addLine(line, value, levelColor(row, colors), size.row, numbered);
   if (!numbered || !small) return;
   const under = parent.addStack();
   addBar(under, row, colors, size);
   under.addSpacer(null);
+}
+
+// A column of a fixed width, its text at the right edge, so the rows' values line up; an empty
+// text leaves the column empty.
+function addCell(parent, text, color, size, bold, width) {
+  const cell = parent.addStack();
+  cell.size = new Size(width, 0);
+  cell.addSpacer(null);
+  if (text) addLine(cell, text, color, size, bold);
 }
 
 // A bar: a track of the size's width and height holding a fill whose width is the share.
@@ -383,7 +433,8 @@ function levelColor(row, colors) {
 }
 
 // "Hermes 0.21.3 · 0.21.5 available" on the left, "Cron 27 active · 1 failing" on the right.
-function addFooter(widget, doc, colors, size) {
+function addFooter(widget, doc, colors, family) {
+  const { note: size } = LAYOUT[family];
   const { hermes, cron } = doc;
   const known = hermes && (hermes.running || hermes.latest);
   if (!known && !cron) return;
@@ -394,13 +445,18 @@ function addFooter(widget, doc, colors, size) {
     addLine(line, running + update, colors.mut, size);
   }
   line.addSpacer(null);
-  if (cron) addLine(line, cronText(cron), cron.state === "ok" ? colors.mut : colors.warn, size);
+  const words = cron && cronText(cron, family === "large");
+  if (cron) addLine(line, words, cron.state === "ok" ? colors.mut : colors.warn, size);
 }
 
-function cronText(cron) {
+// "Cron 27 active · 1 failing"; with `paused` (large) the paused jobs too, as the screen counts
+// them: "Cron 36 active · 9 paused".
+function cronText(cron, paused) {
   if (CRON_WORDS[cron.state]) return `Cron ${CRON_WORDS[cron.state]}`;
-  const active = `Cron ${cron.active || 0} active`;
-  return cron.failing > 0 ? `${active} · ${cron.failing} failing` : active;
+  const parts = [`Cron ${cron.active || 0} active`];
+  if (paused && cron.paused > 0) parts.push(`${cron.paused} paused`);
+  if (cron.failing > 0) parts.push(`${cron.failing} failing`);
+  return parts.join(" · ");
 }
 
 // ---- SHA-256 (FIPS 180-4), the name of an address: Scriptable's API has no hash of its own, and
