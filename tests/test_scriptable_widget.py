@@ -917,7 +917,8 @@ def test_a_clear_background_is_clear_in_every_size_over_any_theme(
 
 CLEAR = "#00000000"
 CARD_RADIUS = 20  # the card that holds the lines on Android (ScriptWidget)
-CARD_RIM = ["#ffffff4d", 1]  # its rim: white of 0.3, 1 dp
+CARD_RIM = "#ffffff4d"  # its rim: a stack of white of 0.3 around it, 1 dp
+RIM_PADDING = [1, 1, 1, 1]
 NO_PADDING = [0, 0, 0, 0]
 FLEX = {"type": "spacer", "length": None}
 GAP = {"type": "gap"}  # what a stack's spacing puts between two of its children
@@ -1014,13 +1015,19 @@ def card_problems(name: str, reports: dict[str, Any]) -> list[str]:
     ios, android = last(reports[name])["widget"], last(reports[f"android/{name}"])["widget"]
     if (android["background"], android["padding"]) != (CLEAR, NO_PADDING):
         return [f"the widget has {android['background']} and padding {android['padding']}"]
-    if len(android["children"]) != 1:
-        return [f"{len(android['children'])} children, not one card"]
-    card = android["children"][0]
+    rims = android["children"]
+    if len(rims) != 1 or len(rims[0]["children"]) != 1:
+        return ["not one rim holding one card"]
+    rim, card = rims[0], rims[0]["children"][0]
     keys = ("type", "layout", "radius", "border", "background", "padding")
-    own = [card[key] for key in keys]
-    want = ["stack", "v", CARD_RADIUS, CARD_RIM, ios["background"], ios["padding"]]
-    found = [] if own == want else [f"the card is {own}, not {want}"]
+    own = [[rim[key] for key in keys], [card[key] for key in keys]]
+    want = [
+        ["stack", "v", CARD_RADIUS, None, CARD_RIM, RIM_PADDING],
+        ["stack", "v", CARD_RADIUS - 1, None, ios["background"], ios["padding"]],
+    ]
+    found = [] if own == want else [f"the rim and the card are {own}, not {want}"]
+    if any(stack["border"] for stack in tree_nodes(android, "stack")):
+        found.append("a border: ScriptWidget draws a bordered stack's lines in no height")
     if weight_trap(slots(card)):
         found.append("a flexible spacer shares the height with an inner column of lines")
     scales = [n["scale"] for kind in ("text", "date") for n in tree_nodes(card, kind)]
@@ -1041,7 +1048,8 @@ def card_problems(name: str, reports: dict[str, Any]) -> list[str]:
 
 def test_android_draws_in_a_card_with_rounded_corners_and_a_rim(reports: dict[str, Any]) -> None:
     """ScriptWidget (Android; tried on a Xiaomi with HyperOS 21.12) draws a widget square: there
-    the lines go in a card with rounded corners, the background and a light rim, over a widget of
+    the lines go in a card with rounded corners and the background, in a light rim (a stack: the
+    card's own border drew its lines in no height, 21.12), over a widget of
     no colour and no padding, for every document in every size, fresh, from a stale cache and
     with no data. A text never shrinks there (ScriptWidget draws a text that may shrink as a
     picture of its own width, and the age stuck to the headline). "No data" draws iOS's lines,
@@ -1076,7 +1084,7 @@ def test_android_fits_three_rows_fresh_and_stale_roomy_and_full(
     got, problems = run_stub(SCRIPT, tmp_path, runs), []
     for run_name, report in got.items():
         doc, run = cases[run_name.partition("/")[2]], last(report)
-        card = run["widget"]["children"][0]
+        card = run["widget"]["children"][0]["children"][0]
         found = [f"error: {error}" for error in report["errors"]] + fit_problems(card)
         if height(card, line=ANDROID_LINE) > ANDROID_INSIDE[1]:
             found.append(f"height {height(card, line=ANDROID_LINE):.1f} > {ANDROID_INSIDE[1]}")
@@ -1118,7 +1126,7 @@ def test_a_number_background_is_the_themes_at_that_opacity(
         for system in ("iOS", "Android"):
             for name, colour in want.items():
                 widget = last(got[f"{system}/{name}"])["widget"]
-                drawn = widget if system == "iOS" else widget["children"][0]
+                drawn = widget if system == "iOS" else widget["children"][0]["children"][0]
                 assert drawn["background"] == colour, (value, system, name)
 
 

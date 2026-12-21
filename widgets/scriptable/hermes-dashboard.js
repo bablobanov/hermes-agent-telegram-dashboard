@@ -80,8 +80,9 @@ const ANDROID_FULL = {
 };
 const ANDROID_BLOCK_GAP = 4;
 const CARD_RADIUS = 20;
-// The rim: ScriptWidget lays a card's border colour under all of a card with a background and
-// insets it by the width, so a white of 0.3 lightens the card a little and its edge more.
+// The rim: a stack of a white of 0.3 holding the card a dp in, so it lightens the card a little
+// and its edge more. Not the card's own border: ScriptWidget wraps a bordered stack in a box that
+// drops the height the column gives it, and the card's lines were drawn in none (21.12).
 const CARD_RIM = { hex: "#ffffff", alpha: 0.3, width: 1 };
 // The screen's words for a cron state without counts.
 const CRON_WORDS = {
@@ -346,7 +347,8 @@ function drawNoData(reason, family) {
 }
 
 // The widget and what holds its lines: in Scriptable the widget itself; on Android a card with
-// rounded corners and the background, over a widget of no colour and no padding.
+// rounded corners and the background in its rim (CARD_RIM), over a widget of no colour and no
+// padding.
 function newWidget(colors) {
   const widget = new ListWidget();
   const fill = BACKGROUND === "clear" ? Color.clear() : colors.bg;
@@ -358,12 +360,17 @@ function newWidget(colors) {
   }
   widget.backgroundColor = Color.clear();
   widget.setPadding(0, 0, 0, 0);
-  const card = widget.addStack();
+  const { width } = CARD_RIM;
+  const rim = widget.addStack();
+  rim.layoutVertically();
+  const shade = new Color(CARD_RIM.hex, CARD_RIM.alpha);
+  rim.backgroundColor = BACKGROUND === "clear" ? Color.clear() : shade;
+  rim.cornerRadius = CARD_RADIUS;
+  rim.setPadding(width, width, width, width);
+  const card = rim.addStack();
   card.layoutVertically();
   card.backgroundColor = fill;
-  card.cornerRadius = CARD_RADIUS;
-  card.borderColor = new Color(CARD_RIM.hex, CARD_RIM.alpha);
-  card.borderWidth = CARD_RIM.width;
+  card.cornerRadius = CARD_RADIUS - width;
   card.setPadding(12, 14, 12, 14);
   card.spacing = 2;
   return { widget, body: card };
