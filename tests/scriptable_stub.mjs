@@ -4,7 +4,9 @@
 //
 // <dir>/runs.json lists the runs. A run is a phone: a widget family (null: run in the app), the
 // widget's parameter, the Keychain, the HTTP answers in order, the answers to alerts, and its
-// clock (`now`, ISO 8601; the real time when the stub starts if not given). The script runs
+// clock (`now`, ISO 8601; the real time when the stub starts if not given), and its system
+// (`system`, what `Device.systemName()` answers: "iOS" if not given; ScriptWidget, a
+// Scriptable-compatible app for Android, answers "Android"). The script runs
 // `times` times on that phone (files and Keychain kept, the clock moved `minutes_between` between
 // runs), each time in a fresh vm context with recording fakes as its globals and a `Date` that
 // stands still at the phone's clock (`Date.now()`, `new Date()`); a file's modification date is
@@ -316,6 +318,7 @@ function fakes(phone, inv) {
     Keychain: klass(run, "Keychain", null, keychain(run, phone)),
     FileManager: klass(run, "FileManager", null, { local: () => fileManager(run, phone) }),
     Alert: klass(run, "Alert", () => alert(run, phone, inv, inApp)),
+    Device: klass(run, "Device", null, { systemName: () => phone.spec.system ?? "iOS" }),
     Script: klass(run, "Script", null, {
       setWidget: (widget) => {
         check(run, "Script.setWidget(widget)", want.kind("ListWidget"), widget);
@@ -529,7 +532,10 @@ function gradientOut(phone, g) {
 function out(phone, element) {
   const n = element[NODE];
   const p = n.props;
-  const text = { color: colorOut(p.textColor), font: fontOut(p.font), lines: p.lineLimit ?? null };
+  const text = {
+    color: colorOut(p.textColor), font: fontOut(p.font), lines: p.lineLimit ?? null,
+    scale: p.minimumScaleFactor ?? null,
+  };
   if (n.type === "text") return { type: "text", text: p.text, ...text };
   if (n.type === "date") return { type: "date", date_ms: p.date.getTime(), style: n.style ?? "date", ...text };
   if (n.type === "spacer") return { type: "spacer", length: p.length };

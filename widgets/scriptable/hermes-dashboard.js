@@ -59,8 +59,14 @@ const TITLES = { attention: "🛠 Needs attention", limits: "🧠 Limits used" }
 const SCREEN_LINES = ["✓", "❔"]; // the marks only: the screen puts a no-break space after ✓
 const MINUTES_PER_DAY = 24 * 60;
 // The widget's background: "theme" is the theme's (for "telegram", which has no colours of its
-// own, the grey of iOS's own widgets); "clear" is none of ours, what shows is iOS's.
+// own, the grey of iOS's own widgets); "clear" is none of ours, what shows is iOS's; a number
+// from 0 to 1 is the theme's at that opacity (0.6: the wallpaper shows through on Android).
 const BACKGROUND = "theme";
+// ScriptWidget, a Scriptable-compatible widget app for Android, says "Android" here. There the
+// lines go in a card with rounded corners (an Android widget is drawn square), the widget itself
+// has no colour, and a text keeps its type size (`style`).
+const ANDROID = Device.systemName() === "Android";
+const CARD_RADIUS = 20;
 // The screen's words for a cron state without counts.
 const CRON_WORDS = {
   unknown: "no data", unsupported: "not observed",
@@ -227,17 +233,17 @@ function drawFeed(doc, family, stale) {
   if (family === "large") return drawLarge(doc, colors, stale);
   const small = family === "small";
   const size = LAYOUT[family];
-  const widget = newWidget(colors);
-  widget.spacing = size.gap;
-  addHead(widget, doc, colors, stale, small, size);
+  const { widget, body } = newWidget(colors);
+  body.spacing = size.gap;
+  addHead(body, doc, colors, stale, small, size);
   for (const line of doc.attention.slice(0, size.attention)) {
-    addLine(widget, line, colors.warn, size.note);
+    addLine(body, line, colors.warn, size.note);
   }
-  widget.addSpacer(small ? null : 4);
-  addRows(widget, rowsOf(doc), colors, family, size);
-  widget.addSpacer(null);
-  if (small) addAge(widget, doc.collected_at, colors.mut, size.note);
-  else addFooter(widget, doc, colors, family);
+  body.addSpacer(small ? null : 4);
+  addRows(body, rowsOf(doc), colors, family, size);
+  body.addSpacer(null);
+  if (small) addAge(body, doc.collected_at, colors.mut, size.note);
+  else addFooter(body, doc, colors, family);
   return widget;
 }
 
@@ -253,22 +259,22 @@ function drawLarge(doc, colors, stale) {
   const shown = Math.min(rows.length, LAYOUT.large.rows);
   const roomy = notes.length + screen.length + shown + (stale ? 1 : 0) <= ROOMY_LINES;
   const size = roomy ? { ...LAYOUT.large, ...LAYOUT.large.roomy } : LAYOUT.large;
-  const widget = newWidget(colors);
-  widget.spacing = size.gap;
-  addHead(widget, doc, colors, stale, false, size);
+  const { widget, body } = newWidget(colors);
+  body.spacing = size.gap;
+  addHead(body, doc, colors, stale, false, size);
   const block = (title, texts, color) => {
     if (!texts.length) return;
-    if (roomy) widget.addSpacer(null);
-    if (roomy && title) addLine(widget, title, colors.ink, size.note, true);
-    for (const text of texts) addLine(widget, text, color, size.note);
+    if (roomy) body.addSpacer(null);
+    if (roomy && title) addLine(body, title, colors.ink, size.note, true);
+    for (const text of texts) addLine(body, text, color, size.note);
   };
   block(TITLES.attention, notes, colors.warn);
   block(null, screen, colors.mut);
-  widget.addSpacer(roomy ? null : 4);
-  if (roomy) addLine(widget, TITLES.limits, colors.ink, size.note, true);
-  addRows(widget, rows, colors, "large", size);
-  widget.addSpacer(null);
-  addFooter(widget, doc, colors, "large");
+  body.addSpacer(roomy ? null : 4);
+  if (roomy) addLine(body, TITLES.limits, colors.ink, size.note, true);
+  addRows(body, rows, colors, "large", size);
+  body.addSpacer(null);
+  addFooter(body, doc, colors, "large");
   return widget;
 }
 
@@ -311,18 +317,46 @@ function addStale(widget, stale, colors) {
 
 function drawNoData(reason, family) {
   const colors = systemColors();
-  const widget = newWidget(colors);
-  addLine(widget, "⚠ No data", colors.warn, family === "small" ? 14 : 15, true);
-  addLine(widget, reason, colors.mut, 12);
+  const { widget, body } = newWidget(colors);
+  addLine(body, "⚠ No data", colors.warn, family === "small" ? 14 : 15, true);
+  addLine(body, reason, colors.mut, 12);
+  if (ANDROID) fillCard(body);
   return widget;
 }
 
+// The widget and what holds its lines: in Scriptable the widget itself; on Android a card with
+// rounded corners and the background, over a widget of no colour and no padding.
 function newWidget(colors) {
   const widget = new ListWidget();
-  widget.backgroundColor = BACKGROUND === "clear" ? Color.clear() : colors.bg;
-  widget.setPadding(12, 14, 12, 14);
+  const fill = BACKGROUND === "clear" ? Color.clear() : colors.bg;
   widget.spacing = 2;
-  return widget;
+  if (!ANDROID) {
+    widget.backgroundColor = fill;
+    widget.setPadding(12, 14, 12, 14);
+    return { widget, body: widget };
+  }
+  widget.backgroundColor = Color.clear();
+  widget.setPadding(0, 0, 0, 0);
+  const card = widget.addStack();
+  card.layoutVertically();
+  card.backgroundColor = fill;
+  card.cornerRadius = CARD_RADIUS;
+  card.setPadding(12, 14, 12, 14);
+  card.spacing = 2;
+  return { widget, body: card };
+}
+
+// ScriptWidget sizes a stack to what it holds unless a flexible spacer stretches it: a row with
+// one takes the card across the widget, one under the lines takes it down to the widget's foot.
+// The feed's drawing has both (its rows, the spacer above the footer); "No data" gets them here.
+function fillCard(card) {
+  card.addStack().addSpacer(null);
+  card.addSpacer(null);
+}
+
+// The opacity BACKGROUND gives the theme's background: the number, held to 0 to 1; else 1.
+function backgroundAlpha() {
+  return Number.isFinite(BACKGROUND) ? Math.min(Math.max(BACKGROUND, 0), 1) : 1;
 }
 
 // The theme's colours from the feed, or the system's for "telegram" (no colours of its own).
@@ -330,6 +364,7 @@ function paletteOf(theme) {
   if (!theme || !theme.colors) return systemColors();
   const colors = {};
   for (const [token, hex] of Object.entries(theme.colors)) colors[token] = new Color(hex);
+  if (theme.colors.bg) colors.bg = new Color(theme.colors.bg, backgroundAlpha());
   return colors;
 }
 
@@ -337,7 +372,7 @@ function systemColors() {
   const pair = (light, dark, a) => Color.dynamic(new Color(light, a), new Color(dark, a));
   const ink = Color.dynamic(Color.black(), Color.white());
   const bar = pair("#007aff", "#0a84ff", 1);
-  const bg = Color.dynamic(Color.white(), new Color("#1c1c1e"));
+  const bg = pair("#ffffff", "#1c1c1e", backgroundAlpha());
   const [mut, trk] = [pair("#000000", "#ffffff", 0.65), pair("#000000", "#ffffff", 0.12)];
   const [warn, crit] = [pair("#996c0f", "#ecbf62", 1), pair("#973033", "#ea8386", 1)];
   return { bg, ink, val: ink, mut, trk, warn, crit, bar, bar2: bar };
@@ -347,7 +382,9 @@ function style(element, color, size, bold) {
   element.font = bold ? Font.boldSystemFont(size) : Font.systemFont(size);
   element.textColor = color;
   element.lineLimit = 1;
-  element.minimumScaleFactor = 0.75;
+  // ScriptWidget draws a text that may shrink as a picture of its own width, and the flexible
+  // spacer beside it then gets no room (the age stuck to the headline): there it keeps its size.
+  if (!ANDROID) element.minimumScaleFactor = 0.75;
   return element;
 }
 

@@ -364,12 +364,13 @@ def reports(
     )
     (folder / "not-json.txt").write_text("<html>502 Bad Gateway</html>", encoding="utf-8")
     (folder / LONG_FILE).write_text(json.dumps(long_document()), encoding="utf-8")
-    runs = [run for run, _ in NO_DATA_RUNS] + APP_RUNS + _cached_runs() + _old_runs()
+    runs = APP_RUNS + _cached_runs() + _old_runs()
     runs += [_two_widgets_run(), _query_and_case_run(), _long_fresh_run(), _colliding_run()]
+    drawn = [run for run, _ in NO_DATA_RUNS]
     for family in FAMILIES:
         for name, doc in docs.items():
-            runs.append(phone(f"fresh/{family}/{name}", family, ok(name), now=clock(doc)))
-            runs.append(
+            drawn.append(phone(f"fresh/{family}/{name}", family, ok(name), now=clock(doc)))
+            drawn.append(
                 phone(
                     f"stale/{family}/{name}",
                     family,
@@ -380,7 +381,9 @@ def reports(
                     now=clock(doc),
                 )
             )
-    return run_stub(SCRIPT, folder, runs)
+    # The same phones on Android (ScriptWidget): the test of the card compares the two.
+    android = [{**run, "name": f"android/{run['name']}", "system": "Android"} for run in drawn]
+    return run_stub(SCRIPT, folder, runs + drawn + android)
 
 
 def long_document() -> dict[str, Any]:
@@ -908,6 +911,111 @@ def test_a_clear_background_is_clear_in_every_size_over_any_theme(
     got = run_stub(script, tmp_path, runs)
     backgrounds = {f: last(got[f"clear/{f}"])["widget"]["background"] for f in FAMILIES}
     assert backgrounds == dict.fromkeys(FAMILIES, "#00000000")
+
+
+CLEAR = "#00000000"
+CARD_RADIUS = 20  # the card that holds the lines on Android (ScriptWidget)
+NO_PADDING = [0, 0, 0, 0]
+
+
+def tree_nodes(node: dict[str, Any], kind: str) -> list[dict[str, Any]]:
+    """Every node of ``kind`` in a widget tree, ``node`` itself included."""
+    found = [node] if node["type"] == kind else []
+    for child in node.get("children", []):
+        found += tree_nodes(child, kind)
+    return found
+
+
+def unscaled(node: dict[str, Any]) -> dict[str, Any]:
+    """The tree without the texts' ``minimumScaleFactor``: what iOS and Android draw alike."""
+    kept = {key: value for key, value in node.items() if key != "scale"}
+    if "children" in node:
+        kept["children"] = [unscaled(child) for child in node["children"]]
+    return kept
+
+
+def is_fill(nodes: list[dict[str, Any]]) -> bool:
+    """The end of "No data"'s card on Android: a row holding only a flexible spacer (it takes the
+    card across the widget), then a flexible spacer (down to the widget's foot)."""
+    if len(nodes) != 2:
+        return False
+    row, spacer = nodes
+    flexible = {"type": "spacer", "length": None}
+    return row["type"] == "stack" and row["children"] == [flexible] and spacer == flexible
+
+
+def card_problems(ios: dict[str, Any], android: dict[str, Any], no_data: bool) -> list[str]:
+    """How an Android widget differs from its iOS one beyond the card (``[]``: it does not)."""
+    if (android["background"], android["padding"]) != (CLEAR, NO_PADDING):
+        return [f"the widget has {android['background']} and padding {android['padding']}"]
+    if len(android["children"]) != 1:
+        return [f"{len(android['children'])} children, not one card"]
+    card = android["children"][0]
+    keys = ("type", "layout", "radius", "background", "padding", "spacing")
+    own = [card[key] for key in keys]
+    want = ["stack", "v", CARD_RADIUS, ios["background"], ios["padding"], ios["spacing"]]
+    found = [] if own == want else [f"the card is {own}, not {want}"]
+    lines = [unscaled(child) for child in card["children"]]
+    if no_data and is_fill(lines[-2:]):
+        lines = lines[:-2]
+    elif no_data:
+        found.append("no row and spacer stretch No data's card")
+    if lines != [unscaled(child) for child in ios["children"]]:
+        found.append("the lines are not iOS's")
+    scales = [n["scale"] for kind in ("text", "date") for n in tree_nodes(card, kind)]
+    if any(scale is not None for scale in scales):
+        found.append(f"a text may shrink: {sorted(set(map(str, scales)))}")
+    return found
+
+
+def test_android_draws_ios_lines_in_a_card_with_rounded_corners(reports: dict[str, Any]) -> None:
+    """ScriptWidget (Android; tried on a Xiaomi with HyperOS 21.12) draws a widget square: there
+    the lines go in a card with rounded corners and the background, over a widget of no colour
+    and no padding; in the card, the lines iOS draws, for every document in every size, fresh,
+    from a stale cache and with no data. A text keeps its type size there: ScriptWidget draws a
+    text that may shrink as a picture of its own width, and the age stuck to the headline."""
+    problems, names = [], [n for n in reports if n.startswith(("fresh/", "stale/", "no-data/"))]
+    for name in names:
+        ios, android = last(reports[name])["widget"], last(reports[f"android/{name}"])["widget"]
+        found = card_problems(ios, android, name.startswith("no-data/"))
+        problems += [f"{name}: {problem}" for problem in found]
+        if not found and any(n["scale"] != 0.75 for n in tree_nodes(ios, "text")):
+            problems.append(f"{name}: an iOS text that may not shrink")
+    assert names and not problems, failed(problems)
+
+
+def test_a_number_background_is_the_themes_at_that_opacity(
+    docs: dict[str, dict[str, Any]], tmp_path: Path
+) -> None:
+    """``BACKGROUND = 0.6``: the theme's background at that opacity, a theme's own colour and the
+    system's grey for ``telegram`` (and "No data"), on iOS and in Android's card; a number past
+    1 is opaque."""
+    source = SCRIPT.read_text(encoding="utf-8")
+    assert source.count(THEME_BACKGROUND) == 1, "the script no longer sets BACKGROUND in one line"
+    for value, alpha in (("0.6", "99"), ("2", "")):
+        script = tmp_path / f"background-{value}.js"
+        script.write_text(
+            source.replace(THEME_BACKGROUND, f"const BACKGROUND = {value};"), encoding="utf-8"
+        )
+        names = [DEMO_FILE, f"s{DEMO_STATE:02d}-telegram.json"]
+        for name in names:
+            (tmp_path / name).write_text(json.dumps(docs[name], ensure_ascii=False), "utf-8")
+        runs = [
+            phone(f"{system}/{name}", "medium", ok(name), now=clock(docs[name]), system=system)
+            for system in ("iOS", "Android")
+            for name in names
+        ]
+        runs += [phone(f"{s}/no-key", "medium", keychain={}, system=s) for s in ("iOS", "Android")]
+        got = run_stub(script, tmp_path, runs)
+        assert not [r["errors"] for r in got.values() if r["errors"]], value
+        theme = docs[DEMO_FILE]["theme"]["colors"]["bg"]
+        grey = f"dynamic(#ffffff{alpha},#1c1c1e{alpha})"
+        want = {DEMO_FILE: f"{theme}{alpha}", names[1]: grey, "no-key": grey}
+        for system in ("iOS", "Android"):
+            for name, colour in want.items():
+                widget = last(got[f"{system}/{name}"])["widget"]
+                drawn = widget if system == "iOS" else widget["children"][0]
+                assert drawn["background"] == colour, (value, system, name)
 
 
 WORKS_LINE = "✓\xa0Gateway ✓\xa0Telegram ✓\xa0Backup ✓\xa0Drift ✓\xa0Cron"
