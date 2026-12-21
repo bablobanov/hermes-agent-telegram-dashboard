@@ -64,11 +64,17 @@ const MINUTES_PER_DAY = 24 * 60;
 const BACKGROUND = "theme";
 // ScriptWidget, a Scriptable-compatible widget app for Android, says "Android" here. There the
 // lines go in a card with rounded corners (an Android widget is drawn square), the widget itself
-// has no colour, and a text never shrinks but is drawn at ANDROID_TYPE of its size (`style`):
-// at the full size a share ran past its 52-point column ("⚠ 8…" in large), where iOS shrinks it.
+// has no colour, and a text never shrinks (`style`). So large has wider columns there and a
+// shorter bar (ANDROID_COLUMNS: "⚠ 100%" ran past 52; a row fits the 315 dp inside the card of
+// a 343-dp widget, a Xiaomi's 21.12), its footer two lines; and a card keeps one flexible
+// spacer, above its foot (large's blocks fixed gaps, small's row under the headline): a column
+// shares its free height between its flexible spacers and the inner column ScriptWidget moves
+// lines past the tenth into (Glance's weights), so with more than one the limits and the footer
+// were cut short (21.12); the one left takes it all.
 const ANDROID = Device.systemName() === "Android";
 const CARD_RADIUS = 20;
-const ANDROID_TYPE = 0.85;
+const ANDROID_COLUMNS = { name: 104, bar: 66, value: 62, reset: 52 };
+const ANDROID_BLOCK_GAP = 6;
 // The screen's words for a cron state without counts.
 const CRON_WORDS = {
   unknown: "no data", unsupported: "not observed",
@@ -228,8 +234,9 @@ function familyOf() {
   return config.runsInWidget ? "small" : "medium";
 }
 
-// Small: the headline, the loudest row, the moment. Medium: the headline with the moment, what
-// needs attention, the limits, the Hermes and cron line. Large: drawLarge.
+// Small: the headline, the loudest row (amid the free height; on Android under the headline, as
+// a card keeps one flexible spacer, see ANDROID), the moment. Medium: the headline with the
+// moment, what needs attention, the limits, the Hermes and cron line. Large: drawLarge.
 function drawFeed(doc, family, stale) {
   const colors = paletteOf(doc.theme);
   if (family === "large") return drawLarge(doc, colors, stale);
@@ -241,7 +248,7 @@ function drawFeed(doc, family, stale) {
   for (const line of doc.attention.slice(0, size.attention)) {
     addLine(body, line, colors.warn, size.note);
   }
-  body.addSpacer(small ? null : 4);
+  body.addSpacer(small && !ANDROID ? null : 4);
   addRows(body, rowsOf(doc), colors, family, size);
   body.addSpacer(null);
   if (small) addAge(body, doc.collected_at, colors.mut, size.note);
@@ -260,19 +267,21 @@ function drawLarge(doc, colors, stale) {
   const screen = screenLines(doc);
   const shown = Math.min(rows.length, LAYOUT.large.rows);
   const roomy = notes.length + screen.length + shown + (stale ? 1 : 0) <= ROOMY_LINES;
-  const size = roomy ? { ...LAYOUT.large, ...LAYOUT.large.roomy } : LAYOUT.large;
+  const large = ANDROID ? { ...LAYOUT.large, ...ANDROID_COLUMNS } : LAYOUT.large;
+  const size = roomy ? { ...large, ...LAYOUT.large.roomy } : large;
+  const spread = ANDROID ? ANDROID_BLOCK_GAP : null; // the gap between roomy blocks
   const { widget, body } = newWidget(colors);
   body.spacing = size.gap;
   addHead(body, doc, colors, stale, false, size);
   const block = (title, texts, color) => {
     if (!texts.length) return;
-    if (roomy) body.addSpacer(null);
+    if (roomy) body.addSpacer(spread);
     if (roomy && title) addLine(body, title, colors.ink, size.note, true);
     for (const text of texts) addLine(body, text, color, size.note);
   };
   block(TITLES.attention, notes, colors.warn);
   block(null, screen, colors.mut);
-  body.addSpacer(roomy ? null : 4);
+  body.addSpacer(roomy ? spread : 4);
   if (roomy) addLine(body, TITLES.limits, colors.ink, size.note, true);
   addRows(body, rows, colors, "large", size);
   body.addSpacer(null);
@@ -381,8 +390,7 @@ function systemColors() {
 }
 
 function style(element, color, size, bold) {
-  const type = ANDROID ? Math.round(size * ANDROID_TYPE * 10) / 10 : size;
-  element.font = bold ? Font.boldSystemFont(type) : Font.systemFont(type);
+  element.font = bold ? Font.boldSystemFont(size) : Font.systemFont(size);
   element.textColor = color;
   element.lineLimit = 1;
   // ScriptWidget draws a text that may shrink as a picture of its own width, and the flexible
@@ -516,22 +524,32 @@ function levelColor(row, colors) {
   return row.percent === null ? colors.mut : colors.val;
 }
 
-// "Hermes 0.21.3 · 0.21.5 available" on the left, "Cron 27 active · 1 failing" on the right.
+// "Hermes 0.21.3 · 0.21.5 available" on the left, "Cron 27 active · 1 failing" on the right; on
+// Android large has them a line each, as its type never shrinks to fit the two in one.
 function addFooter(widget, doc, colors, family) {
   const { note: size } = LAYOUT[family];
   const { hermes, cron } = doc;
   const known = hermes && (hermes.running || hermes.latest);
   if (!known && !cron) return;
+  const words = cron && cronText(cron, family === "large");
+  const color = cron && cron.state === "ok" ? colors.mut : colors.warn;
+  if (ANDROID && family === "large") {
+    if (known) addLine(widget, hermesText(hermes), colors.mut, size);
+    if (cron) addLine(widget, words, color, size);
+    return;
+  }
   const line = widget.addStack();
   line.spacing = 6; // a long Hermes line is cut short of the cron's, never runs into it
-  if (known) {
-    const running = hermes.running ? `Hermes ${hermes.running}` : "Hermes";
-    const update = hermes.behind > 0 && hermes.latest ? ` · ${hermes.latest} available` : "";
-    addLine(line, running + update, colors.mut, size);
-  }
+  if (known) addLine(line, hermesText(hermes), colors.mut, size);
   line.addSpacer(null);
-  const words = cron && cronText(cron, family === "large");
-  if (cron) addLine(line, words, cron.state === "ok" ? colors.mut : colors.warn, size);
+  if (cron) addLine(line, words, color, size);
+}
+
+// "Hermes 0.21.3", and " · 0.21.5 available" when it is behind.
+function hermesText(hermes) {
+  const running = hermes.running ? `Hermes ${hermes.running}` : "Hermes";
+  const update = hermes.behind > 0 && hermes.latest ? ` · ${hermes.latest} available` : "";
+  return running + update;
 }
 
 // "Cron 27 active · 1 failing"; with `paused` (large) the paused jobs too, as the screen counts

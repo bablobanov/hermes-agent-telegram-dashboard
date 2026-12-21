@@ -915,9 +915,20 @@ def test_a_clear_background_is_clear_in_every_size_over_any_theme(
 
 CLEAR = "#00000000"
 CARD_RADIUS = 20  # the card that holds the lines on Android (ScriptWidget)
-ANDROID_TYPE = 0.85  # what Android draws of a text's size: it cannot shrink a line as iOS does
 NO_PADDING = [0, 0, 0, 0]
-FONT = re.compile(r"(\w+)\(([\d.]+)\)")
+FLEX = {"type": "spacer", "length": None}
+GAP = {"type": "gap"}  # what a stack's spacing puts between two of its children
+MAX_SLOTS = 10  # RemoteViews' children of a column; ScriptWidget nests the slots past the ninth
+ROW_ROOM = 315  # inside the card of a 343-dp widget (a Xiaomi's, 21.12): 343 less 14 and 14
+# A character's width in ems on that Xiaomi (MiSans), from its widget 21.12: "⚠ 100%" in bold at
+# 10.2 took 40 dp, "Claude week" at 10.2 took 58.
+EM = {"bold": 0.66, "regular": 0.53}
+
+
+def text_width(node: dict[str, Any]) -> float:
+    """About how wide a text is drawn on that Xiaomi, in dp."""
+    em = EM["bold"] if (node["font"] or "").startswith("bold") else EM["regular"]
+    return len(node["text"]) * em * type_size(node)
 
 
 def tree_nodes(node: dict[str, Any], kind: str) -> list[dict[str, Any]]:
@@ -929,20 +940,37 @@ def tree_nodes(node: dict[str, Any], kind: str) -> list[dict[str, Any]]:
 
 
 def bare(node: dict[str, Any]) -> dict[str, Any]:
-    """The tree without the texts' ``minimumScaleFactor`` and type sizes, the font's name kept:
-    what iOS and Android draw alike."""
+    """The tree without the texts' ``minimumScaleFactor``: what iOS and Android draw alike."""
     kept = {key: value for key, value in node.items() if key != "scale"}
-    if kept.get("font"):
-        kept["font"] = FONT.sub(r"\1", kept["font"])
     if "children" in node:
         kept["children"] = [bare(child) for child in node["children"]]
     return kept
 
 
-def type_sizes(node: dict[str, Any]) -> list[float]:
-    """The type size of every text and date in a tree, in the tree's order."""
-    fonts = [n["font"] or "" for kind in ("text", "date") for n in tree_nodes(node, kind)]
-    return [float(m.group(2)) if (m := FONT.fullmatch(font)) else math.nan for font in fonts]
+def marks(node: dict[str, Any]) -> list[tuple[Any, ...]]:
+    """The texts and dates of a tree in its order, each with its colour and font."""
+    if node["type"] in ("text", "date"):
+        return [(node.get("text", node.get("date_ms")), node["color"], node["font"])]
+    return [mark for child in node.get("children", []) for mark in marks(child)]
+
+
+def slots(stack: dict[str, Any]) -> list[dict[str, Any]]:
+    """A stack's children with the gaps its spacing puts between them, as ScriptWidget lays
+    them out in one row or column."""
+    out: list[dict[str, Any]] = []
+    for child in stack["children"]:
+        out += [GAP, child] if out and stack["spacing"] else [child]
+    return out
+
+
+def weight_trap(column: list[dict[str, Any]]) -> bool:
+    """Whether ScriptWidget's column of these slots shares its free height between a flexible
+    spacer and the inner column it nests the slots past the ninth in that holds one too (Glance's
+    weights): the inner column's lines are then cut short, as large's limits were (21.12)."""
+    if len(column) <= MAX_SLOTS:
+        return False
+    direct, rest = column[: MAX_SLOTS - 1], column[MAX_SLOTS - 1 :]
+    return (FLEX in direct and FLEX in rest) or weight_trap(rest)
 
 
 def is_fill(nodes: list[dict[str, Any]]) -> bool:
@@ -951,11 +979,35 @@ def is_fill(nodes: list[dict[str, Any]]) -> bool:
     if len(nodes) != 2:
         return False
     row, spacer = nodes
-    flexible = {"type": "spacer", "length": None}
-    return row["type"] == "stack" and row["children"] == [flexible] and spacer == flexible
+    return row["type"] == "stack" and row["children"] == [FLEX] and spacer == FLEX
 
 
-def card_problems(ios: dict[str, Any], android: dict[str, Any], no_data: bool) -> list[str]:
+def one_spacer_problems(card: dict[str, Any], ios: dict[str, Any]) -> list[str]:
+    """Android's small and large against iOS's: every text and date in the order iOS draws them;
+    one flexible spacer, above the foot (large's footer, a line each; small's moment); rows that
+    fit ROW_ROOM; a share and a reset within their columns (a text never shrinks there)."""
+    found = [] if marks(card) == marks(ios) else ["not the texts and dates of iOS"]
+    children = card["children"]
+    flexible = [i for i, child in enumerate(children) if child == FLEX]
+    if len(flexible) != 1 or any(
+        c["type"] not in ("text", "date") for c in children[flexible[0] + 1 :]
+    ):
+        found.append(f"flexible spacers at {flexible}, not one above the foot's lines")
+    cells = [c for c in tree_nodes(card, "stack") if c["size"] and c["children"][:1] == [FLEX]]
+    for cell in cells:
+        for text in tree_nodes(cell, "text"):
+            if text_width(text) > cell["size"][0]:
+                found.append(f"{text['text']!r} runs past its {cell['size'][0]}-dp column")
+    for row in children:
+        sized = [c["size"][0] for c in row.get("children", []) if c.get("size")]
+        if row["type"] == "stack" and sized:
+            width = sum(sized) + (row["spacing"] or 0) * (len(row["children"]) - 1)
+            if width > ROW_ROOM:
+                found.append(f"a row of {width} dp")
+    return found
+
+
+def card_problems(name: str, ios: dict[str, Any], android: dict[str, Any]) -> list[str]:
     """How an Android widget differs from its iOS one beyond the card (``[]``: it does not)."""
     if (android["background"], android["padding"]) != (CLEAR, NO_PADDING):
         return [f"the widget has {android['background']} and padding {android['padding']}"]
@@ -966,35 +1018,36 @@ def card_problems(ios: dict[str, Any], android: dict[str, Any], no_data: bool) -
     own = [card[key] for key in keys]
     want = ["stack", "v", CARD_RADIUS, ios["background"], ios["padding"], ios["spacing"]]
     found = [] if own == want else [f"the card is {own}, not {want}"]
-    lines = [bare(child) for child in card["children"]]
-    if no_data and is_fill(lines[-2:]):
-        lines = lines[:-2]
-    elif no_data:
-        found.append("no row and spacer stretch No data's card")
-    if lines != [bare(child) for child in ios["children"]]:
-        found.append("the lines are not iOS's")
+    if weight_trap(slots(card)):
+        found.append("a flexible spacer shares the height with an inner column of lines")
     scales = [n["scale"] for kind in ("text", "date") for n in tree_nodes(card, kind)]
     if any(scale is not None for scale in scales):
         found.append(f"a text may shrink: {sorted(set(map(str, scales)))}")
-    sizes, wanted = type_sizes(card), [size * ANDROID_TYPE for size in type_sizes(ios)]
-    # The script rounds a size to a tenth: half a tenth off at most, and a float's error.
-    pairs = zip(sizes, wanted, strict=False)  # the lengths are compared first
-    if len(sizes) != len(wanted) or any(not abs(a - b) < 0.0501 for a, b in pairs):
-        found.append(f"type sizes {sizes}, not {ANDROID_TYPE} of iOS's")
+    lines = [bare(child) for child in card["children"]]
+    if name.startswith("no-data/"):
+        if not is_fill(lines[-2:]):
+            return [*found, "no row and spacer stretch No data's card"]
+        lines = lines[:-2]
+    elif "/large/" in name or "/small/" in name:
+        return found + one_spacer_problems(card, ios)
+    if lines != [bare(child) for child in ios["children"]]:
+        found.append("the lines are not iOS's")
     return found
 
 
 def test_android_draws_ios_lines_in_a_card_with_rounded_corners(reports: dict[str, Any]) -> None:
     """ScriptWidget (Android; tried on a Xiaomi with HyperOS 21.12) draws a widget square: there
     the lines go in a card with rounded corners and the background, over a widget of no colour
-    and no padding; in the card, the lines iOS draws, for every document in every size, fresh,
-    from a stale cache and with no data. A text never shrinks there (ScriptWidget draws a text
-    that may shrink as a picture of its own width, and the age stuck to the headline) and is
-    drawn at ANDROID_TYPE of its size (at the full size "⚠ 88%" ran past large's column)."""
+    and no padding, for every document in every size, fresh, from a stale cache and with no data.
+    A text never shrinks there (ScriptWidget draws a text that may shrink as a picture of its own
+    width, and the age stuck to the headline). Medium and "No data" draw iOS's lines; small and
+    large iOS's texts with one flexible spacer, above the foot (large: the wider columns, the
+    footer a line each): no column shares its height between a flexible spacer and lines it
+    nests, as large's limits were cut short (21.12)."""
     problems, names = [], [n for n in reports if n.startswith(("fresh/", "stale/", "no-data/"))]
     for name in names:
         ios, android = last(reports[name])["widget"], last(reports[f"android/{name}"])["widget"]
-        found = card_problems(ios, android, name.startswith("no-data/"))
+        found = card_problems(name, ios, android)
         problems += [f"{name}: {problem}" for problem in found]
         if not found and any(n["scale"] != 0.75 for n in tree_nodes(ios, "text")):
             problems.append(f"{name}: an iOS text that may not shrink")
