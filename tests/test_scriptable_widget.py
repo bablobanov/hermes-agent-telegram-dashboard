@@ -978,7 +978,8 @@ def card_problems(ios: dict[str, Any], android: dict[str, Any], no_data: bool) -
         found.append(f"a text may shrink: {sorted(set(map(str, scales)))}")
     sizes, wanted = type_sizes(card), [size * ANDROID_TYPE for size in type_sizes(ios)]
     # The script rounds a size to a tenth: half a tenth off at most, and a float's error.
-    if len(sizes) != len(wanted) or any(not abs(a - b) < 0.0501 for a, b in zip(sizes, wanted)):
+    pairs = zip(sizes, wanted, strict=False)  # the lengths are compared first
+    if len(sizes) != len(wanted) or any(not abs(a - b) < 0.0501 for a, b in pairs):
         found.append(f"type sizes {sizes}, not {ANDROID_TYPE} of iOS's")
     return found
 
