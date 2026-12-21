@@ -87,11 +87,12 @@ const ANDROID_FULL = {
 };
 const ANDROID_BLOCK_GAP = 4;
 const CARD_RADIUS = 20;
-// The card's opacity on Android: white type over it stays at 4.5:1 or more over the lightest
-// wallpaper. No rim: ScriptWidget draws a border as a plate of its colour under the whole card
-// (it greyed the card, 21.12) or, under a card of no plain colour, as a picture of 128 px
-// stretched over it (some 6 dp thick here); and it drew a bordered card's lines in no height.
-const ANDROID_SHADE = 0.55;
+// The card's opacity on Android, picked by eye on a home screen (21.12): the wallpaper shows
+// through, and white type over its lightest patch is at about 2.4:1 (0.55 kept 4.5:1). No rim:
+// ScriptWidget draws a border as a plate of its colour under the whole card (it greyed the card,
+// 21.12) or, under a card of no plain colour, as a picture of 128 px stretched over it (some
+// 6 dp thick here); and it drew a bordered card's lines in no height.
+const ANDROID_SHADE = 0.35;
 // The screen's words for a cron state without counts.
 const CRON_WORDS = {
   unknown: "no data", unsupported: "not observed",

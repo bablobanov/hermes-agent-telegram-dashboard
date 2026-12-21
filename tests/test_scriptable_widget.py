@@ -936,7 +936,7 @@ def test_a_clear_background_is_clear_in_every_size_over_any_theme(
 
 CLEAR = "#00000000"
 CARD_RADIUS = 20  # the card that holds the lines on Android (ScriptWidget)
-SHADE = "8c"  # its opacity there, 0.55: white type keeps 4.5:1 over the lightest wallpaper
+SHADE = "59"  # its opacity there, 0.35: picked by eye on a home screen (21.12)
 NO_PADDING = [0, 0, 0, 0]
 FLEX = {"type": "spacer", "length": None}
 GAP = {"type": "gap"}  # what a stack's spacing puts between two of its children
@@ -1087,7 +1087,7 @@ def card_problems(name: str, reports: dict[str, Any]) -> list[str]:
 
 def test_android_draws_in_a_black_card_with_rounded_corners(reports: dict[str, Any]) -> None:
     """ScriptWidget (Android; tried on a Xiaomi with HyperOS 21.12) draws a widget square: there
-    the lines go in a card with rounded corners and the background at 0.55, black for the
+    the lines go in a card with rounded corners and the background at 0.35, black for the
     system's grey, with no border (ScriptWidget's greyed the card and drew its lines in no
     height, 21.12), over a widget of no colour and no padding, in the dark colours whatever the
     phone's theme, for every document in every size, fresh, from a stale cache and with no
