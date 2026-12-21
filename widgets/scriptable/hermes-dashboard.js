@@ -17,10 +17,11 @@
 // widget says "no key"; put the URL in FEED_URL and run the script in the app, and it asks for
 // the key of that address.
 //
-// The script asks iOS for a refresh 5 minutes after each run, or at the moment the data turns
-// stale when that is sooner; iOS decides when it comes, for a widget seen often every 15 to 60
-// minutes, and may run it later than asked. When the feed cannot be reached, the widget draws the
-// last good document with "⚠ stale", why (an HTTP status, "offline") and how long ago it came;
+// The script asks for a refresh when the feed's next document is due (its moment, a period and
+// FEED_LAG_MINUTES), or at the moment the data turns stale when that is sooner, and every 5
+// minutes while that document is late; iOS decides when it comes, for a widget seen often every
+// 15 to 60 minutes, and may run it later than asked. When the feed cannot be reached, the widget
+// draws the last good document with "⚠ stale", why (an HTTP status, "offline") and when it came;
 // with nothing cached it says "⚠ No data" and why ("no key" too), never the URL. Data older than
 // two of the feed's periods is "⚠ stale" too, its mark muted: the feed stops advancing while the
 // gateway's Telegram adapter is away. That is checked when the widget refreshes: between runs it
@@ -35,7 +36,8 @@ const OPEN_URL = "";
 const KEY_PREFIX = "hermes-dashboard-feed-key"; // an address's Keychain entry: KEY_PREFIX-<digest>
 const CACHE_PREFIX = "hermes-dashboard-feed"; // its last good document: CACHE_PREFIX-<digest>.json
 const CONTRACT = 1; // the version of the feed this script reads
-const REFRESH_MINUTES = 5;
+const REFRESH_MINUTES = 5; // a retry while the feed's next document is late, or with none
+const FEED_LAG_MINUTES = 2; // how long after its moment and a period the next document is out
 const OLD_PERIODS = 2; // data older than this many of the feed's periods is stale
 const MUTED_MARK = "⚪"; // the feed's mark for "unknown": stale data shows no green
 const VERSION_MARK = "🤖"; // the Telegram screen's mark of the Hermes line
@@ -223,21 +225,26 @@ function isOld(doc) {
   return Date.now() > oldAfter(doc);
 }
 
-// The moment after which the document is old, in ms; NaN for a document with no moment.
-function oldAfter(doc) {
+// The moment after which the document is old (`periods` of the feed after its own), in ms; NaN
+// for a document with no moment.
+function oldAfter(doc, periods = OLD_PERIODS) {
   const at = doc.collected_at ? new Date(doc.collected_at).getTime() : NaN;
   const period = doc.period_seconds;
   if (Number.isNaN(at) || typeof period !== "number" || !(period > 0)) return NaN;
-  return at + OLD_PERIODS * period * 1000;
+  return at + periods * period * 1000;
 }
 
-// The next run asked of iOS: in REFRESH_MINUTES, or sooner at the first millisecond the drawn
-// document is old, since "⚠ stale" and the muted mark are drawn only at a run. iOS decides when
-// the run comes and may run it later.
+// The next run asked of the phone: when the feed's next document is due (FEED_LAG_MINUTES after
+// its moment and a period: a run before it would draw the same data and spend the battery), or
+// sooner at the first millisecond the drawn document is old, since "⚠ stale" and the muted mark
+// are drawn only at a run. With the next document late, or no moment, in REFRESH_MINUTES. The
+// phone decides when the run comes and may run it later.
 function refreshAt(doc) {
-  const soon = Date.now() + REFRESH_MINUTES * 60 * 1000;
+  const now = Date.now();
+  const due = doc ? oldAfter(doc, 1) + FEED_LAG_MINUTES * 60 * 1000 : NaN;
+  const next = due > now ? due : now + REFRESH_MINUTES * 60 * 1000;
   const old = doc ? oldAfter(doc) + 1 : NaN;
-  return new Date(old > Date.now() && old < soon ? old : soon);
+  return new Date(old > now && old < next ? old : next);
 }
 
 // ---- Drawing
@@ -427,11 +434,15 @@ function addLine(parent, text, color, size, bold) {
   return style(parent.addText(text), color, size, bold);
 }
 
-// A moment relative to now ("12 minutes"), which iOS keeps current; nothing without a moment.
+// A moment relative to now ("12 minutes"), which iOS keeps current; on Android its time
+// ("21:02"): ScriptWidget writes an age down when it draws, and the widget draws once a period.
+// Nothing without a moment.
 function addAge(parent, moment, color, size = 11) {
   const at = moment ? new Date(moment) : null;
   if (!at || Number.isNaN(at.getTime())) return;
-  style(parent.addDate(at), color, size).applyRelativeStyle();
+  const date = style(parent.addDate(at), color, size);
+  if (ANDROID) date.applyTimeStyle();
+  else date.applyRelativeStyle();
 }
 
 // A row per window with its share, or per provider with its words ("login expired"). A window

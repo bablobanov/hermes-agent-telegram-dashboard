@@ -99,6 +99,7 @@ SOME_DAY = "2026-12-15T09:00:00+00:00"
 # Where a redirect of the feed's address leads: a login page of another host.
 ELSEWHERE = "https://login.example/sign-in"
 REFRESH_MS = 5 * 60 * 1000
+FEED_LAG_MS = 2 * 60 * 1000  # how long after its moment and a period the next document is out
 # ``telegram`` has no colours of its own: the widget is white, or the grey of iOS's own widgets.
 SYSTEM_BG = "dynamic(#ffffff,#1c1c1e)"
 # The screen's words for a cron state without counts.
@@ -365,7 +366,8 @@ def reports(
     (folder / "not-json.txt").write_text("<html>502 Bad Gateway</html>", encoding="utf-8")
     (folder / LONG_FILE).write_text(json.dumps(long_document()), encoding="utf-8")
     runs = APP_RUNS + _cached_runs() + _old_runs()
-    runs += [_two_widgets_run(), _query_and_case_run(), _long_fresh_run(), _colliding_run()]
+    runs += [_two_widgets_run(), _query_and_case_run(), _long_fresh_run(), _long_late_run()]
+    runs += [_long_old_run(), _colliding_run()]
     drawn = [run for run, _ in NO_DATA_RUNS]
     for family in FAMILIES:
         for name, doc in docs.items():
@@ -494,6 +496,18 @@ def _long_fresh_run() -> dict[str, Any]:
     return phone("refresh/long", "medium", ok(LONG_FILE), now=clock(long_document()))
 
 
+def _long_late_run() -> dict[str, Any]:
+    """Three minutes after the next document was due, the feed still serving this one."""
+    late = long_document()["period_seconds"] + FEED_LAG_MS / 1000 + 180
+    return phone("refresh/late", "medium", ok(LONG_FILE), now=clock(long_document(), late))
+
+
+def _long_old_run() -> dict[str, Any]:
+    """A minute after the data turned old, the feed still serving it."""
+    old = 2 * long_document()["period_seconds"] + 60
+    return phone("refresh/old", "medium", ok(LONG_FILE), now=clock(long_document(), old))
+
+
 def last(report: dict[str, Any]) -> dict[str, Any]:
     invocation: dict[str, Any] = report["invocations"][-1]
     return invocation
@@ -511,14 +525,19 @@ def sent(report: dict[str, Any]) -> list[tuple[str, dict[str, str]]]:
 
 
 def refresh_after(doc: dict[str, Any] | None, started_ms: int) -> int:
-    """Codex C3: the moment the script asks iOS for its next run: five minutes on, or the first
-    millisecond the document is older than two periods when that is sooner and still ahead."""
+    """The moment the script asks the phone for its next run: when the feed's next document is
+    due (a period and FEED_LAG_MS after this one's moment), five minutes on when that is past;
+    Codex C3: the first millisecond the document is older than two periods when that is sooner
+    and still ahead."""
     soon = started_ms + REFRESH_MS
     if doc is None or doc["collected_at"] is None:
         return soon
     at = int(datetime.fromisoformat(doc["collected_at"]).timestamp() * 1000)
-    old = at + 2 * doc["period_seconds"] * 1000 + 1
-    return old if started_ms < old < soon else soon
+    period = doc["period_seconds"] * 1000
+    due = at + period + FEED_LAG_MS
+    after = due if due > started_ms else soon
+    old = at + 2 * period + 1
+    return old if started_ms < old < after else after
 
 
 def bearer(key: str) -> dict[str, str]:
@@ -1048,6 +1067,8 @@ def card_problems(name: str, reports: dict[str, Any]) -> list[str]:
         found.append("a border: ScriptWidget draws a bordered stack's lines in no height")
     if weight_trap(slots(card)):
         found.append("a flexible spacer shares the height with an inner column of lines")
+    if {date["style"] for date in tree_nodes(card, "date")} - {"time"}:
+        found.append("an age: ScriptWidget writes it down when it draws, not its time")
     scales = [n["scale"] for kind in ("text", "date") for n in tree_nodes(card, kind)]
     if any(scale is not None for scale in scales):
         found.append(f"a text may shrink: {sorted(set(map(str, scales)))}")
@@ -1585,14 +1606,17 @@ def test_the_query_and_the_host_s_case_name_the_same_address(reports: dict[str, 
     assert len({digest(URL), digest(URL_B), digest(f"{URL}/x")}) == 3
 
 
-def test_the_next_run_is_asked_for_when_the_data_turns_old_if_that_is_sooner(
+def test_the_next_run_is_asked_for_when_the_next_document_is_due_or_the_data_turns_old(
     reports: dict[str, Any],
 ) -> None:
-    """Codex C3: ``⚠ stale`` and the muted mark are drawn at a run, and iOS runs the script when
-    it decides. So the script asks for the next run five minutes on, or at the first millisecond
-    the data is older than two periods when that is sooner: a minute after data of period 60 s,
-    in 60 s and 1 ms; at two periods to the second, in 1 ms. Data of period 1800 s, data already
-    old, a document with no moment and no document at all: in five minutes."""
+    """A run oftener than the feed's documents draws the same data and spends the battery (the
+    feed's period was 30 minutes, 21.12): the script asks for the next run when the next document
+    is due, a period and two minutes after this one's moment: a minute after data of period
+    1800 s, in 31 minutes. Codex C3: ``⚠ stale`` and the muted mark are drawn at a run, so at the
+    first millisecond the data is older than two periods when that is sooner: a minute after
+    data of period 60 s, in 60 s and 1 ms; at two periods to the second, in 1 ms; already old,
+    a second later, when its next one is due. The next document late, data already old and its
+    next one late, a document with no moment and no document at all: in five minutes."""
 
     def asked(name: str) -> int:
         run = last(reports[name])
@@ -1601,8 +1625,10 @@ def test_the_next_run_is_asked_for_when_the_data_turns_old_if_that_is_sooner(
 
     assert asked(f"fresh/medium/{DEMO_FILE}") == 60_001
     assert asked("old/medium/60/at") == 1
-    assert asked("refresh/long") == REFRESH_MS
-    assert asked("old/medium/60/past") == REFRESH_MS
+    assert asked("refresh/long") == 1800_000 + FEED_LAG_MS - 60_000
+    assert asked("refresh/late") == REFRESH_MS
+    assert asked("old/medium/60/past") == 59_000
+    assert asked("refresh/old") == REFRESH_MS
     assert asked("old/waiting") == REFRESH_MS
     assert asked("no-data/no-key") == REFRESH_MS
 
