@@ -424,6 +424,36 @@ add [`log_skip /v1/feed`](https://caddyserver.com/docs/caddyfile/directives/log_
 may still quote a request line: the header form (Scriptable below) keeps the key out of every
 address.
 
+### Android (ScriptWidget)
+
+[ScriptWidget](https://github.com/b1ink301/ScriptWidget), a Scriptable-compatible widget app for
+Android (GPL-3.0, an APK on its GitHub releases), runs the iPhone's script below,
+[`widgets/scriptable/hermes-dashboard.js`](../../widgets/scriptable/hermes-dashboard.js), as it is,
+and refreshes it by itself. Tried with ScriptWidget 0.2.3 built from its source on a Xiaomi with
+HyperOS (December 2026), the phone on which KWGT below did not refresh by itself.
+
+1. Install ScriptWidget and let it run in the background: take it out of battery optimization,
+   and on Xiaomi allow its autostart
+2. Import the script into ScriptWidget, put the address in `FEED_URL` at the top, save, and run
+   it once in the app: it asks for the key and keeps it in ScriptWidget's Keychain (the Android
+   Keystore) for that address, never in the script. ScriptWidget keeps one Keychain for all its
+   scripts, and any of them can read the key: run there only scripts you trust
+3. Add a ScriptWidget widget to the home screen and choose the script. A widget three rows tall
+   is ScriptWidget's medium size, and on Android medium draws all of large: the whole Telegram
+   screen
+
+On Android the lines go in a card with rounded corners, black at `ANDROID_SHADE` (0.35) so the
+wallpaper shows through, in the dark colours whatever the phone's theme. `ANDROID_SHADE` at the
+top of the script takes 0 (no card) to 1 (solid black). The top line shows the data's time
+(`21:02`), not its age: ScriptWidget writes an age down when it draws and does not move it
+between runs. `OPEN_URL` makes a touch open an address, `tg://resolve?domain=<your_bot>` for the
+chat with the agent in the Telegram app; left empty, a touch runs the script again.
+
+ScriptWidget runs the script at the time it asks for (see the iPhone's schedule below), at most
+once in 5 minutes while the screen is on. With the screen off it waits and runs as the screen
+turns on, unless its setting "Refresh while the screen is off" lets it wake the phone (at most
+every 15 minutes); the widget is fresh as soon as you look, so that setting can stay off.
+
 ### Android (KWGT, free)
 
 [KWGT](https://docs.kustom.rocks/) builds a widget from formulas, and its function
@@ -462,7 +492,8 @@ that stop background apps harder, Xiaomi's MIUI and HyperOS among them, may stop
 until their own limits for the app are lifted, and may not let it run even then: on a Xiaomi with
 HyperOS (December 2026), with no battery limits and autostart allowed, the widget did not refresh
 by itself, neither through `wg` nor through a flow on a cron, while a touch (step 4) refreshed it
-every time. There a touch is the refresh, and the battery limits can stay as they were.
+every time. There a touch is the refresh, and the battery limits can stay as they were. On the
+same phone ScriptWidget, above, refreshed by itself.
 
 ### iPhone (Scriptable)
 
@@ -481,9 +512,12 @@ white in light mode and the grey of iOS's own widgets in dark):
   more than nine lines of notes and rows the titles go and the type gets smaller, so a full
   screen still fits a 6.1" iPhone
 
-`BACKGROUND` at the top of the script chooses the background: `"theme"` (the default, as above)
-or `"clear"`, no colour of the script's. On iOS 26 `"clear"` shows the system's glass under the
-widget, as iOS's own widgets have it; on earlier iOS it has not been tried.
+`BACKGROUND` at the top of the script chooses the background: `"theme"` (the default, as above),
+`"clear"`, no colour of the script's, or a number from 0 to 1, the theme's background at that
+opacity. On iOS 26 `"clear"` shows the system's glass under the widget, as iOS's own widgets have
+it; on earlier iOS it has not been tried. `OPEN_URL` makes a touch open an address instead of
+running the script, `tg://resolve?domain=<your_bot>` for the chat with the agent; Scriptable
+gives a widget's URL precedence over its "When Interacting".
 
 1. Copy the script into Scriptable, put the address, `https://dashboard.example.com/v1/feed`, in
    `FEED_URL` at the top of the script, and run it once in the app: it asks for the key and keeps
@@ -522,8 +556,10 @@ the key again, put the address in `FEED_URL` at the top of the script as well an
 in the app: on the 404 it asks for the key and keeps the new one for that address. Without
 `FEED_URL` a run in the app has no address and asks for nothing.
 
-The script asks for its next run 5 minutes after the last, or at the moment the data turns stale
-when that comes sooner, and iOS decides when it comes
+The script asks for its next run when the feed's next document is due: its moment, a period
+(`period_seconds`) and two minutes for it to come out, so the widget runs once a period and not
+oftener; every 5 minutes while that document is late; and at the moment the data turns stale
+when that comes sooner. iOS decides when the run comes
 ([`refreshAfterDate`](https://scriptable.app/docs/reference/listwidget/)): Apple puts a widget
 viewed often at 40 to 70 refreshes a day, roughly every 15 to 60 minutes
 ([WidgetKit](https://developer.apple.com/documentation/widgetkit/keeping-a-widget-up-to-date)), so
