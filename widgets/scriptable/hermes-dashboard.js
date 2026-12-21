@@ -35,6 +35,7 @@ const CONTRACT = 1; // the version of the feed this script reads
 const REFRESH_MINUTES = 5;
 const OLD_PERIODS = 2; // data older than this many of the feed's periods is stale
 const MUTED_MARK = "⚪"; // the feed's mark for "unknown": stale data shows no green
+const VERSION_MARK = "🤖"; // the Telegram screen's mark of the Hermes line
 // What each size has room for: lines of "Needs attention", rows of limits, the bar's width and
 // height, the width of a row's name; and its type: the headline, a row, a note (attention, the
 // age, the footer), the space between lines. Large is twice as tall as medium and draws more,
@@ -63,18 +64,25 @@ const MINUTES_PER_DAY = 24 * 60;
 // from 0 to 1 is the theme's at that opacity (0.6: the wallpaper shows through on Android).
 const BACKGROUND = "theme";
 // ScriptWidget, a Scriptable-compatible widget app for Android, says "Android" here. There the
-// lines go in a card with rounded corners (an Android widget is drawn square), the widget itself
-// has no colour, and a text never shrinks (`style`). So large has wider columns there and a
-// shorter bar (ANDROID_COLUMNS: "⚠ 100%" ran past 52; a row fits the 315 dp inside the card of
-// a 343-dp widget, a Xiaomi's 21.12), its footer two lines; and a card keeps one flexible
-// spacer, above its foot (large's blocks fixed gaps, small's row under the headline): a column
-// shares its free height between its flexible spacers and the inner column ScriptWidget moves
-// lines past the tenth into (Glance's weights), so with more than one the limits and the footer
-// were cut short (21.12); the one left takes it all.
+// lines go in a card with rounded corners (an Android widget is drawn square) and a light rim,
+// the widget itself has no colour, and a text never shrinks (`style`). Its widget of three rows
+// of a home screen is medium (large starts at 300 dp tall) and draws all of large, as the
+// Telegram screen, in ANDROID_FULL: type and gaps that fit the 259 by 315 dp inside the card of
+// a 283 by 343 widget (a Xiaomi's, 21.12; Android's line is about 1.37 of its type, iOS's 1.19).
+// A card keeps one flexible spacer, above its foot (large's blocks fixed gaps, small's row under
+// the headline): a column shares its free height between its flexible spacers and the inner
+// column ScriptWidget moves lines past the tenth into (Glance's weights), so with more than one
+// the limits and the footer were cut short (21.12); the one left takes it all.
 const ANDROID = Device.systemName() === "Android";
+const ANDROID_FULL = {
+  attention: 3, rows: 7, bar: 84, height: 6, name: 96, value: 52, reset: 46,
+  head: 15, row: 11, note: 10.5, gap: 0, roomy: { head: 16, row: 12, note: 11, height: 7, gap: 1 },
+};
+const ANDROID_BLOCK_GAP = 4;
 const CARD_RADIUS = 20;
-const ANDROID_COLUMNS = { name: 104, bar: 66, value: 62, reset: 52 };
-const ANDROID_BLOCK_GAP = 6;
+// The rim: ScriptWidget lays a card's border colour under all of a card with a background and
+// insets it by the width, so a white of 0.3 lightens the card a little and its edge more.
+const CARD_RIM = { hex: "#ffffff", alpha: 0.3, width: 1 };
 // The screen's words for a cron state without counts.
 const CRON_WORDS = {
   unknown: "no data", unsupported: "not observed",
@@ -236,10 +244,11 @@ function familyOf() {
 
 // Small: the headline, the loudest row (amid the free height; on Android under the headline, as
 // a card keeps one flexible spacer, see ANDROID), the moment. Medium: the headline with the
-// moment, what needs attention, the limits, the Hermes and cron line. Large: drawLarge.
+// moment, what needs attention, the limits, the Hermes and cron line (on Android: drawLarge).
+// Large: drawLarge.
 function drawFeed(doc, family, stale) {
   const colors = paletteOf(doc.theme);
-  if (family === "large") return drawLarge(doc, colors, stale);
+  if (family === "large" || (ANDROID && family === "medium")) return drawLarge(doc, colors, stale);
   const small = family === "small";
   const size = LAYOUT[family];
   const { widget, body } = newWidget(colors);
@@ -260,15 +269,16 @@ function drawFeed(doc, family, stale) {
 // checked; "Limits used", each with its time to the reset; Hermes and cron. Roomy (ROOMY_LINES
 // lines or fewer of notes, screen, rows and the stale line): titles, bigger type, the blocks
 // spread over the height. Else no titles, smaller type and gaps, one flexible spacer (above the
-// footer): eight rows, three notes, two screen lines and the stale line fit a 6.1" phone.
+// footer): eight rows, three notes, two screen lines and the stale line fit a 6.1" phone. On
+// Android in ANDROID_FULL, the roomy blocks apart by ANDROID_BLOCK_GAP (see ANDROID).
 function drawLarge(doc, colors, stale) {
+  const large = ANDROID ? ANDROID_FULL : LAYOUT.large;
   const rows = rowsOf(doc);
-  const notes = doc.attention.slice(0, LAYOUT.large.attention);
+  const notes = doc.attention.slice(0, large.attention);
   const screen = screenLines(doc);
-  const shown = Math.min(rows.length, LAYOUT.large.rows);
+  const shown = Math.min(rows.length, large.rows);
   const roomy = notes.length + screen.length + shown + (stale ? 1 : 0) <= ROOMY_LINES;
-  const large = ANDROID ? { ...LAYOUT.large, ...ANDROID_COLUMNS } : LAYOUT.large;
-  const size = roomy ? { ...large, ...LAYOUT.large.roomy } : large;
+  const size = roomy ? { ...large, ...large.roomy } : large;
   const spread = ANDROID ? ANDROID_BLOCK_GAP : null; // the gap between roomy blocks
   const { widget, body } = newWidget(colors);
   body.spacing = size.gap;
@@ -285,7 +295,7 @@ function drawLarge(doc, colors, stale) {
   if (roomy) addLine(body, TITLES.limits, colors.ink, size.note, true);
   addRows(body, rows, colors, "large", size);
   body.addSpacer(null);
-  addFooter(body, doc, colors, "large");
+  addFooter(body, doc, colors, "large", size);
   return widget;
 }
 
@@ -352,6 +362,8 @@ function newWidget(colors) {
   card.layoutVertically();
   card.backgroundColor = fill;
   card.cornerRadius = CARD_RADIUS;
+  card.borderColor = new Color(CARD_RIM.hex, CARD_RIM.alpha);
+  card.borderWidth = CARD_RIM.width;
   card.setPadding(12, 14, 12, 14);
   card.spacing = 2;
   return { widget, body: card };
@@ -524,32 +536,26 @@ function levelColor(row, colors) {
   return row.percent === null ? colors.mut : colors.val;
 }
 
-// "Hermes 0.21.3 · 0.21.5 available" on the left, "Cron 27 active · 1 failing" on the right; on
-// Android large has them a line each, as its type never shrinks to fit the two in one.
-function addFooter(widget, doc, colors, family) {
-  const { note: size } = LAYOUT[family];
+// "🤖 Hermes 0.21.3 → 0.21.5" on the left, "Cron 27 active · 1 failing" on the right.
+function addFooter(widget, doc, colors, family, size = LAYOUT[family]) {
   const { hermes, cron } = doc;
   const known = hermes && (hermes.running || hermes.latest);
   if (!known && !cron) return;
-  const words = cron && cronText(cron, family === "large");
-  const color = cron && cron.state === "ok" ? colors.mut : colors.warn;
-  if (ANDROID && family === "large") {
-    if (known) addLine(widget, hermesText(hermes), colors.mut, size);
-    if (cron) addLine(widget, words, color, size);
-    return;
-  }
   const line = widget.addStack();
   line.spacing = 6; // a long Hermes line is cut short of the cron's, never runs into it
-  if (known) addLine(line, hermesText(hermes), colors.mut, size);
+  if (known) addLine(line, hermesText(hermes), colors.mut, size.note);
   line.addSpacer(null);
-  if (cron) addLine(line, words, color, size);
+  if (!cron) return;
+  const color = cron.state === "ok" ? colors.mut : colors.warn;
+  addLine(line, cronText(cron, family === "large"), color, size.note);
 }
 
-// "Hermes 0.21.3", and " · 0.21.5 available" when it is behind.
+// The version as the Telegram screen words it: "🤖 Hermes 0.21.3 → 0.21.5" behind Latest,
+// "🤖 Hermes 0.21.5 ✓" on it, the running version alone else.
 function hermesText(hermes) {
-  const running = hermes.running ? `Hermes ${hermes.running}` : "Hermes";
-  const update = hermes.behind > 0 && hermes.latest ? ` · ${hermes.latest} available` : "";
-  return running + update;
+  const head = `${VERSION_MARK} Hermes${hermes.running ? ` ${hermes.running}` : ""}`;
+  if (hermes.behind > 0 && hermes.latest) return `${head} → ${hermes.latest}`;
+  return hermes.behind === 0 && hermes.running ? `${head} ✓` : head;
 }
 
 // "Cron 27 active · 1 failing"; with `paused` (large) the paused jobs too, as the screen counts

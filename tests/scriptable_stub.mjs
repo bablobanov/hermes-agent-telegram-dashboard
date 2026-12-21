@@ -547,7 +547,9 @@ function out(phone, element) {
   if (n.type === "widget") {
     return { ...box, refresh_after_ms: isDate(p.refreshAfterDate) ? p.refreshAfterDate.getTime() : null };
   }
-  return { ...box, layout: n.layout, size: pairOut(p.size, "width", "height"), radius: p.cornerRadius ?? null };
+  const border = p.borderColor ? [colorOut(p.borderColor), p.borderWidth ?? null] : null;
+  return { ...box, layout: n.layout, size: pairOut(p.size, "width", "height"),
+    radius: p.cornerRadius ?? null, border };
 }
 
 function walk(node, type, into = []) {
