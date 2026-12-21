@@ -545,7 +545,8 @@ function out(phone, element) {
     children: n.children.map((child) => out(phone, child)),
   };
   if (n.type === "widget") {
-    return { ...box, refresh_after_ms: isDate(p.refreshAfterDate) ? p.refreshAfterDate.getTime() : null };
+    return { ...box, url: p.url ?? null,
+      refresh_after_ms: isDate(p.refreshAfterDate) ? p.refreshAfterDate.getTime() : null };
   }
   const border = p.borderColor ? [colorOut(p.borderColor), p.borderWidth ?? null] : null;
   return { ...box, layout: n.layout, size: pairOut(p.size, "width", "height"),

@@ -917,8 +917,7 @@ def test_a_clear_background_is_clear_in_every_size_over_any_theme(
 
 CLEAR = "#00000000"
 CARD_RADIUS = 20  # the card that holds the lines on Android (ScriptWidget)
-CARD_RIM = "#ffffff4d"  # its rim: a stack of white of 0.3 around it, 1 dp
-RIM_PADDING = [1, 1, 1, 1]
+SHADE = "8c"  # its opacity there, 0.55: white type keeps 4.5:1 over the lightest wallpaper
 NO_PADDING = [0, 0, 0, 0]
 FLEX = {"type": "spacer", "length": None}
 GAP = {"type": "gap"}  # what a stack's spacing puts between two of its children
@@ -947,20 +946,41 @@ def tree_nodes(node: dict[str, Any], kind: str) -> list[dict[str, Any]]:
     return found
 
 
-def bare(node: dict[str, Any]) -> dict[str, Any]:
-    """The tree without the texts' ``minimumScaleFactor``: what iOS and Android draw alike."""
+def night(colour: str | None) -> str | None:
+    """The dark one of a colour that follows the phone's theme (iOS's ``dynamic``), as Android
+    always draws; any other colour as it is."""
+    if colour and colour.startswith("dynamic("):
+        return colour[len("dynamic(") : -1].split(",")[1]
+    return colour
+
+
+def bare(node: dict[str, Any], dark: bool = False) -> dict[str, Any]:
+    """The tree without the texts' ``minimumScaleFactor``: what iOS and Android draw alike;
+    ``dark``: its colours as Android draws them."""
     kept = {key: value for key, value in node.items() if key != "scale"}
+    if dark and "color" in kept:
+        kept["color"] = night(kept["color"])
     if "children" in node:
-        kept["children"] = [bare(child) for child in node["children"]]
+        kept["children"] = [bare(child, dark) for child in node["children"]]
     return kept
 
 
-def marks(node: dict[str, Any], fonts: bool = True) -> list[tuple[Any, ...]]:
-    """The texts and dates of a tree in its order, each with its colour (and font)."""
+def marks(node: dict[str, Any], fonts: bool = True, dark: bool = False) -> list[tuple[Any, ...]]:
+    """The texts and dates of a tree in its order, each with its colour (``dark``: as Android
+    draws it) and font."""
     if node["type"] in ("text", "date"):
-        mark = (node.get("text", node.get("date_ms")), node["color"])
+        mark = (
+            node.get("text", node.get("date_ms")),
+            night(node["color"]) if dark else node["color"],
+        )
         return [(*mark, node["font"]) if fonts else mark]
-    return [mark for child in node.get("children", []) for mark in marks(child, fonts)]
+    return [mark for child in node.get("children", []) for mark in marks(child, fonts, dark)]
+
+
+def shaded(ios_background: str) -> str:
+    """Android's card under what iOS draws opaque: black for the system's grey, a theme's own
+    colour, at SHADE."""
+    return f"#000000{SHADE}" if ios_background == SYSTEM_BG else f"{ios_background}{SHADE}"
 
 
 def slots(stack: dict[str, Any]) -> list[dict[str, Any]]:
@@ -1015,17 +1035,15 @@ def card_problems(name: str, reports: dict[str, Any]) -> list[str]:
     ios, android = last(reports[name])["widget"], last(reports[f"android/{name}"])["widget"]
     if (android["background"], android["padding"]) != (CLEAR, NO_PADDING):
         return [f"the widget has {android['background']} and padding {android['padding']}"]
-    rims = android["children"]
-    if len(rims) != 1 or len(rims[0]["children"]) != 1:
-        return ["not one rim holding one card"]
-    rim, card = rims[0], rims[0]["children"][0]
+    if len(android["children"]) != 1:
+        return ["not one card"]
+    card = android["children"][0]
     keys = ("type", "layout", "radius", "border", "background", "padding")
-    own = [[rim[key] for key in keys], [card[key] for key in keys]]
-    want = [
-        ["stack", "v", CARD_RADIUS, None, CARD_RIM, RIM_PADDING],
-        ["stack", "v", CARD_RADIUS - 1, None, ios["background"], ios["padding"]],
-    ]
-    found = [] if own == want else [f"the rim and the card are {own}, not {want}"]
+    own = [card[key] for key in keys]
+    want = ["stack", "v", CARD_RADIUS, None, shaded(ios["background"]), ios["padding"]]
+    found = [] if own == want else [f"the card is {own}, not {want}"]
+    if "dynamic(" in json.dumps(android):
+        found.append("a colour that follows the phone's theme: Android's are the dark ones")
     if any(stack["border"] for stack in tree_nodes(android, "stack")):
         found.append("a border: ScriptWidget draws a bordered stack's lines in no height")
     if weight_trap(slots(card)):
@@ -1035,23 +1053,24 @@ def card_problems(name: str, reports: dict[str, Any]) -> list[str]:
         found.append(f"a text may shrink: {sorted(set(map(str, scales)))}")
     if name.startswith("no-data/"):
         lines = [bare(child) for child in card["children"]]
-        if not is_fill(lines[-2:]) or lines[:-2] != [bare(c) for c in ios["children"]]:
+        if not is_fill(lines[-2:]) or lines[:-2] != [bare(c, dark=True) for c in ios["children"]]:
             found.append("not iOS's lines and a row and a spacer that stretch the card")
         return found
     if "/small/" in name:
-        same = marks(card) == marks(ios)
+        same = marks(card) == marks(ios, dark=True)
     else:
         large = last(reports[name.replace("/medium/", "/large/")])["widget"]
-        same = marks(card, fonts=False) == marks(large, fonts=False)
+        same = marks(card, fonts=False) == marks(large, fonts=False, dark=True)
     return found + fit_problems(card) + ([] if same else ["not the texts of iOS"])
 
 
-def test_android_draws_in_a_card_with_rounded_corners_and_a_rim(reports: dict[str, Any]) -> None:
+def test_android_draws_in_a_black_card_with_rounded_corners(reports: dict[str, Any]) -> None:
     """ScriptWidget (Android; tried on a Xiaomi with HyperOS 21.12) draws a widget square: there
-    the lines go in a card with rounded corners and the background, in a light rim (a stack: the
-    card's own border drew its lines in no height, 21.12), over a widget of
-    no colour and no padding, for every document in every size, fresh, from a stale cache and
-    with no data. A text never shrinks there (ScriptWidget draws a text that may shrink as a
+    the lines go in a card with rounded corners and the background at 0.55, black for the
+    system's grey, with no border (ScriptWidget's greyed the card and drew its lines in no
+    height, 21.12), over a widget of no colour and no padding, in the dark colours whatever the
+    phone's theme, for every document in every size, fresh, from a stale cache and with no
+    data. A text never shrinks there (ScriptWidget draws a text that may shrink as a
     picture of its own width, and the age stuck to the headline). "No data" draws iOS's lines,
     small iOS's texts; medium (three rows of a home screen: large starts at 300 dp) and large draw
     large's texts, as the Telegram screen. One flexible spacer, above the foot: no column shares
@@ -1084,7 +1103,7 @@ def test_android_fits_three_rows_fresh_and_stale_roomy_and_full(
     got, problems = run_stub(SCRIPT, tmp_path, runs), []
     for run_name, report in got.items():
         doc, run = cases[run_name.partition("/")[2]], last(report)
-        card = run["widget"]["children"][0]["children"][0]
+        card = run["widget"]["children"][0]
         found = [f"error: {error}" for error in report["errors"]] + fit_problems(card)
         if height(card, line=ANDROID_LINE) > ANDROID_INSIDE[1]:
             found.append(f"height {height(card, line=ANDROID_LINE):.1f} > {ANDROID_INSIDE[1]}")
@@ -1100,8 +1119,8 @@ def test_a_number_background_is_the_themes_at_that_opacity(
     docs: dict[str, dict[str, Any]], tmp_path: Path
 ) -> None:
     """``BACKGROUND = 0.6``: the theme's background at that opacity, a theme's own colour and the
-    system's grey for ``telegram`` (and "No data"), on iOS and in Android's card; a number past
-    1 is opaque."""
+    system's grey for ``telegram`` (and "No data"), on iOS and in Android's card (black there);
+    a number past 1 is opaque."""
     source = SCRIPT.read_text(encoding="utf-8")
     assert source.count(THEME_BACKGROUND) == 1, "the script no longer sets BACKGROUND in one line"
     for value, alpha in (("0.6", "99"), ("2", "")):
@@ -1121,13 +1140,41 @@ def test_a_number_background_is_the_themes_at_that_opacity(
         got = run_stub(script, tmp_path, runs)
         assert not [r["errors"] for r in got.values() if r["errors"]], value
         theme = docs[DEMO_FILE]["theme"]["colors"]["bg"]
-        grey = f"dynamic(#ffffff{alpha},#1c1c1e{alpha})"
-        want = {DEMO_FILE: f"{theme}{alpha}", names[1]: grey, "no-key": grey}
-        for system in ("iOS", "Android"):
+        greys = {"iOS": f"dynamic(#ffffff{alpha},#1c1c1e{alpha})", "Android": f"#000000{alpha}"}
+        for system, grey in greys.items():
+            want = {DEMO_FILE: f"{theme}{alpha}", names[1]: grey, "no-key": grey}
             for name, colour in want.items():
                 widget = last(got[f"{system}/{name}"])["widget"]
-                drawn = widget if system == "iOS" else widget["children"][0]["children"][0]
+                drawn = widget if system == "iOS" else widget["children"][0]
                 assert drawn["background"] == colour, (value, system, name)
+
+
+OPEN_URL_LINE = 'const OPEN_URL = "";'
+
+
+def test_a_tap_opens_open_url_and_without_one_runs_the_script(
+    docs: dict[str, dict[str, Any]], tmp_path: Path
+) -> None:
+    """``OPEN_URL`` (the chat with the agent in Telegram): the widget's ``url``, which a tap
+    opens in Scriptable and in ScriptWidget alike, with data and with none; empty, the widget
+    has none and a tap runs the script."""
+    source = SCRIPT.read_text(encoding="utf-8")
+    assert source.count(OPEN_URL_LINE) == 1, "the script no longer sets OPEN_URL in one line"
+    chat = "https://t.me/example_bot"
+    (tmp_path / DEMO_FILE).write_text(json.dumps(docs[DEMO_FILE], ensure_ascii=False), "utf-8")
+    for setting, url in ((f" {chat} ", chat), ("", None)):
+        script = tmp_path / f"open-{url is not None}.js"
+        line = f"const OPEN_URL = {json.dumps(setting)};"
+        script.write_text(source.replace(OPEN_URL_LINE, line), encoding="utf-8")
+        runs = []
+        for system in ("iOS", "Android"):
+            at = clock(docs[DEMO_FILE])
+            runs.append(phone(f"{system}/data", "medium", ok(DEMO_FILE), now=at, system=system))
+            runs.append(phone(f"{system}/no-key", "medium", keychain={}, system=system))
+        got = run_stub(script, tmp_path, runs)
+        assert not [r["errors"] for r in got.values() if r["errors"]], setting
+        urls = {name: last(report)["widget"]["url"] for name, report in got.items()}
+        assert urls == dict.fromkeys(urls, url), setting
 
 
 WORKS_LINE = "✓\xa0Gateway ✓\xa0Telegram ✓\xa0Backup ✓\xa0Drift ✓\xa0Cron"

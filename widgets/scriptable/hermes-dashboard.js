@@ -29,6 +29,9 @@
 // asks for the key.
 
 const FEED_URL = ""; // e.g. "https://example.com/dashboard-feed"; the widget's Parameter wins
+// What a tap on the widget opens, e.g. "https://t.me/<your_bot>" for the chat with the agent;
+// empty: a tap runs the script (Scriptable opens it, ScriptWidget draws the widget again).
+const OPEN_URL = "";
 const KEY_PREFIX = "hermes-dashboard-feed-key"; // an address's Keychain entry: KEY_PREFIX-<digest>
 const CACHE_PREFIX = "hermes-dashboard-feed"; // its last good document: CACHE_PREFIX-<digest>.json
 const CONTRACT = 1; // the version of the feed this script reads
@@ -60,12 +63,14 @@ const TITLES = { attention: "🛠 Needs attention", limits: "🧠 Limits used" }
 const SCREEN_LINES = ["✓", "❔"]; // the marks only: the screen puts a no-break space after ✓
 const MINUTES_PER_DAY = 24 * 60;
 // The widget's background: "theme" is the theme's (for "telegram", which has no colours of its
-// own, the grey of iOS's own widgets); "clear" is none of ours, what shows is iOS's; a number
-// from 0 to 1 is the theme's at that opacity (0.6: the wallpaper shows through on Android).
+// own, the grey of iOS's own widgets, black on Android), opaque on iOS and at ANDROID_SHADE on
+// Android; "clear" is none of ours, what shows is iOS's; a number from 0 to 1 is the theme's at
+// that opacity.
 const BACKGROUND = "theme";
 // ScriptWidget, a Scriptable-compatible widget app for Android, says "Android" here. There the
-// lines go in a card with rounded corners (an Android widget is drawn square) and a light rim,
-// the widget itself has no colour, and a text never shrinks (`style`). Its widget of three rows
+// lines go in a card with rounded corners (an Android widget is drawn square) of black the
+// wallpaper shows through, the widget itself has no colour, the colours are the dark ones
+// whatever the phone's theme, and a text never shrinks (`style`). Its widget of three rows
 // of a home screen is medium (large starts at 300 dp tall) and draws all of large, as the
 // Telegram screen, in ANDROID_FULL: type and gaps that fit the 259 by 315 dp inside the card of
 // a 283 by 343 widget (a Xiaomi's, 21.12; Android's line is about 1.37 of its type, iOS's 1.19).
@@ -80,10 +85,11 @@ const ANDROID_FULL = {
 };
 const ANDROID_BLOCK_GAP = 4;
 const CARD_RADIUS = 20;
-// The rim: a stack of a white of 0.3 holding the card a dp in, so it lightens the card a little
-// and its edge more. Not the card's own border: ScriptWidget wraps a bordered stack in a box that
-// drops the height the column gives it, and the card's lines were drawn in none (21.12).
-const CARD_RIM = { hex: "#ffffff", alpha: 0.3, width: 1 };
+// The card's opacity on Android: white type over it stays at 4.5:1 or more over the lightest
+// wallpaper. No rim: ScriptWidget draws a border as a plate of its colour under the whole card
+// (it greyed the card, 21.12) or, under a card of no plain colour, as a picture of 128 px
+// stretched over it (some 6 dp thick here); and it drew a bordered card's lines in no height.
+const ANDROID_SHADE = 0.55;
 // The screen's words for a cron state without counts.
 const CRON_WORDS = {
   unknown: "no data", unsupported: "not observed",
@@ -347,11 +353,12 @@ function drawNoData(reason, family) {
 }
 
 // The widget and what holds its lines: in Scriptable the widget itself; on Android a card with
-// rounded corners and the background in its rim (CARD_RIM), over a widget of no colour and no
-// padding.
+// rounded corners and the background, over a widget of no colour and no padding.
 function newWidget(colors) {
   const widget = new ListWidget();
   const fill = BACKGROUND === "clear" ? Color.clear() : colors.bg;
+  const open = OPEN_URL.trim();
+  if (open) widget.url = open;
   widget.spacing = 2;
   if (!ANDROID) {
     widget.backgroundColor = fill;
@@ -360,17 +367,10 @@ function newWidget(colors) {
   }
   widget.backgroundColor = Color.clear();
   widget.setPadding(0, 0, 0, 0);
-  const { width } = CARD_RIM;
-  const rim = widget.addStack();
-  rim.layoutVertically();
-  const shade = new Color(CARD_RIM.hex, CARD_RIM.alpha);
-  rim.backgroundColor = BACKGROUND === "clear" ? Color.clear() : shade;
-  rim.cornerRadius = CARD_RADIUS;
-  rim.setPadding(width, width, width, width);
-  const card = rim.addStack();
+  const card = widget.addStack();
   card.layoutVertically();
   card.backgroundColor = fill;
-  card.cornerRadius = CARD_RADIUS - width;
+  card.cornerRadius = CARD_RADIUS;
   card.setPadding(12, 14, 12, 14);
   card.spacing = 2;
   return { widget, body: card };
@@ -384,9 +384,11 @@ function fillCard(card) {
   card.addSpacer(null);
 }
 
-// The opacity BACKGROUND gives the theme's background: the number, held to 0 to 1; else 1.
+// The opacity BACKGROUND gives the theme's background: the number, held to 0 to 1; else 1, on
+// Android ANDROID_SHADE.
 function backgroundAlpha() {
-  return Number.isFinite(BACKGROUND) ? Math.min(Math.max(BACKGROUND, 0), 1) : 1;
+  if (Number.isFinite(BACKGROUND)) return Math.min(Math.max(BACKGROUND, 0), 1);
+  return ANDROID ? ANDROID_SHADE : 1;
 }
 
 // The theme's colours from the feed, or the system's for "telegram" (no colours of its own).
@@ -398,11 +400,14 @@ function paletteOf(theme) {
   return colors;
 }
 
+// iOS's own widgets' colours, light or dark as the phone's theme; on Android the dark ones, on
+// black.
 function systemColors() {
-  const pair = (light, dark, a) => Color.dynamic(new Color(light, a), new Color(dark, a));
-  const ink = Color.dynamic(Color.black(), Color.white());
+  const pair = (light, dark, a) =>
+    ANDROID ? new Color(dark, a) : Color.dynamic(new Color(light, a), new Color(dark, a));
+  const ink = ANDROID ? Color.white() : Color.dynamic(Color.black(), Color.white());
   const bar = pair("#007aff", "#0a84ff", 1);
-  const bg = pair("#ffffff", "#1c1c1e", backgroundAlpha());
+  const bg = pair("#ffffff", ANDROID ? "#000000" : "#1c1c1e", backgroundAlpha());
   const [mut, trk] = [pair("#000000", "#ffffff", 0.65), pair("#000000", "#ffffff", 0.12)];
   const [warn, crit] = [pair("#996c0f", "#ecbf62", 1), pair("#973033", "#ea8386", 1)];
   return { bg, ink, val: ink, mut, trk, warn, crit, bar, bar2: bar };
