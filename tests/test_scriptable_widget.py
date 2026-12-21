@@ -915,7 +915,9 @@ def test_a_clear_background_is_clear_in_every_size_over_any_theme(
 
 CLEAR = "#00000000"
 CARD_RADIUS = 20  # the card that holds the lines on Android (ScriptWidget)
+ANDROID_TYPE = 0.85  # what Android draws of a text's size: its type takes more room than iOS's
 NO_PADDING = [0, 0, 0, 0]
+FONT = re.compile(r"(\w+)\(([\d.]+)\)")
 
 
 def tree_nodes(node: dict[str, Any], kind: str) -> list[dict[str, Any]]:
@@ -926,12 +928,21 @@ def tree_nodes(node: dict[str, Any], kind: str) -> list[dict[str, Any]]:
     return found
 
 
-def unscaled(node: dict[str, Any]) -> dict[str, Any]:
-    """The tree without the texts' ``minimumScaleFactor``: what iOS and Android draw alike."""
+def bare(node: dict[str, Any]) -> dict[str, Any]:
+    """The tree without the texts' ``minimumScaleFactor`` and type sizes, the font's name kept:
+    what iOS and Android draw alike."""
     kept = {key: value for key, value in node.items() if key != "scale"}
+    if kept.get("font"):
+        kept["font"] = FONT.sub(r"\1", kept["font"])
     if "children" in node:
-        kept["children"] = [unscaled(child) for child in node["children"]]
+        kept["children"] = [bare(child) for child in node["children"]]
     return kept
+
+
+def type_sizes(node: dict[str, Any]) -> list[float]:
+    """The type size of every text and date in a tree, in the tree's order."""
+    fonts = [n["font"] or "" for kind in ("text", "date") for n in tree_nodes(node, kind)]
+    return [float(m.group(2)) if (m := FONT.fullmatch(font)) else math.nan for font in fonts]
 
 
 def is_fill(nodes: list[dict[str, Any]]) -> bool:
@@ -955,16 +966,20 @@ def card_problems(ios: dict[str, Any], android: dict[str, Any], no_data: bool) -
     own = [card[key] for key in keys]
     want = ["stack", "v", CARD_RADIUS, ios["background"], ios["padding"], ios["spacing"]]
     found = [] if own == want else [f"the card is {own}, not {want}"]
-    lines = [unscaled(child) for child in card["children"]]
+    lines = [bare(child) for child in card["children"]]
     if no_data and is_fill(lines[-2:]):
         lines = lines[:-2]
     elif no_data:
         found.append("no row and spacer stretch No data's card")
-    if lines != [unscaled(child) for child in ios["children"]]:
+    if lines != [bare(child) for child in ios["children"]]:
         found.append("the lines are not iOS's")
     scales = [n["scale"] for kind in ("text", "date") for n in tree_nodes(card, kind)]
     if any(scale is not None for scale in scales):
         found.append(f"a text may shrink: {sorted(set(map(str, scales)))}")
+    sizes, wanted = type_sizes(card), [size * ANDROID_TYPE for size in type_sizes(ios)]
+    # The script rounds a size to a tenth: half a tenth off at most, and a float's error.
+    if len(sizes) != len(wanted) or any(not abs(a - b) < 0.0501 for a, b in zip(sizes, wanted)):
+        found.append(f"type sizes {sizes}, not {ANDROID_TYPE} of iOS's")
     return found
 
 
@@ -972,8 +987,10 @@ def test_android_draws_ios_lines_in_a_card_with_rounded_corners(reports: dict[st
     """ScriptWidget (Android; tried on a Xiaomi with HyperOS 21.12) draws a widget square: there
     the lines go in a card with rounded corners and the background, over a widget of no colour
     and no padding; in the card, the lines iOS draws, for every document in every size, fresh,
-    from a stale cache and with no data. A text keeps its type size there: ScriptWidget draws a
-    text that may shrink as a picture of its own width, and the age stuck to the headline."""
+    from a stale cache and with no data. A text never shrinks there (ScriptWidget draws a text
+    that may shrink as a picture of its own width, and the age stuck to the headline) and is
+    drawn at ANDROID_TYPE of its size (at the full size the 345 by 360 preview of large ran a
+    line past its foot and "⚠ 88%" past its column)."""
     problems, names = [], [n for n in reports if n.startswith(("fresh/", "stale/", "no-data/"))]
     for name in names:
         ios, android = last(reports[name])["widget"], last(reports[f"android/{name}"])["widget"]
