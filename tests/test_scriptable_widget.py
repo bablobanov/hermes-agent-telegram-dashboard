@@ -915,7 +915,7 @@ def test_a_clear_background_is_clear_in_every_size_over_any_theme(
 
 CLEAR = "#00000000"
 CARD_RADIUS = 20  # the card that holds the lines on Android (ScriptWidget)
-ANDROID_TYPE = 0.85  # what Android draws of a text's size: its type takes more room than iOS's
+ANDROID_TYPE = 0.85  # what Android draws of a text's size: it cannot shrink a line as iOS does
 NO_PADDING = [0, 0, 0, 0]
 FONT = re.compile(r"(\w+)\(([\d.]+)\)")
 
@@ -990,8 +990,7 @@ def test_android_draws_ios_lines_in_a_card_with_rounded_corners(reports: dict[st
     and no padding; in the card, the lines iOS draws, for every document in every size, fresh,
     from a stale cache and with no data. A text never shrinks there (ScriptWidget draws a text
     that may shrink as a picture of its own width, and the age stuck to the headline) and is
-    drawn at ANDROID_TYPE of its size (at the full size the 345 by 360 preview of large ran a
-    line past its foot and "⚠ 88%" past its column)."""
+    drawn at ANDROID_TYPE of its size (at the full size "⚠ 88%" ran past large's column)."""
     problems, names = [], [n for n in reports if n.startswith(("fresh/", "stale/", "no-data/"))]
     for name in names:
         ios, android = last(reports[name])["widget"], last(reports[f"android/{name}"])["widget"]

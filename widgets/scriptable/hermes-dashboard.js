@@ -65,8 +65,7 @@ const BACKGROUND = "theme";
 // ScriptWidget, a Scriptable-compatible widget app for Android, says "Android" here. There the
 // lines go in a card with rounded corners (an Android widget is drawn square), the widget itself
 // has no colour, and a text never shrinks but is drawn at ANDROID_TYPE of its size (`style`):
-// Android's type takes more room than iOS's at one size, and the large size of the 345 by 360
-// preview ran a line past its foot, a share past its 52-point column.
+// at the full size a share ran past its 52-point column ("⚠ 8…" in large), where iOS shrinks it.
 const ANDROID = Device.systemName() === "Android";
 const CARD_RADIUS = 20;
 const ANDROID_TYPE = 0.85;
