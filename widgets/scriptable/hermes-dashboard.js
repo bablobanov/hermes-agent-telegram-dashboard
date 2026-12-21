@@ -226,13 +226,19 @@ function isOld(doc) {
   return Date.now() > oldAfter(doc);
 }
 
-// The moment after which the document is old (`periods` of the feed after its own), in ms; NaN
-// for a document with no moment.
-function oldAfter(doc, periods = OLD_PERIODS) {
+// The document's moment and the feed's period, in ms; null for a document with no moment or a
+// period that is not a finite number above 0.
+function timingOf(doc) {
   const at = doc.collected_at ? new Date(doc.collected_at).getTime() : NaN;
   const period = doc.period_seconds;
-  if (Number.isNaN(at) || typeof period !== "number" || !(period > 0)) return NaN;
-  return at + periods * period * 1000;
+  if (Number.isNaN(at) || !Number.isFinite(period) || !(period > 0)) return null;
+  return { at, period: period * 1000 };
+}
+
+// The moment after which the document is old, in ms; NaN for a document with no moment.
+function oldAfter(doc) {
+  const timing = timingOf(doc);
+  return timing ? timing.at + OLD_PERIODS * timing.period : NaN;
 }
 
 // The next run asked of the phone: when the feed's next document is due (FEED_LAG_MINUTES after
@@ -242,10 +248,16 @@ function oldAfter(doc, periods = OLD_PERIODS) {
 // phone decides when the run comes and may run it later.
 function refreshAt(doc) {
   const now = Date.now();
-  const due = doc ? oldAfter(doc, 1) + FEED_LAG_MINUTES * 60 * 1000 : NaN;
-  const next = due > now ? due : now + REFRESH_MINUTES * 60 * 1000;
+  const retry = now + REFRESH_MINUTES * 60 * 1000;
+  const timing = doc ? timingOf(doc) : null;
+  // A moment ahead of the phone's clock (the server's and the phone's disagree) counts as now: the
+  // wait is never longer than a period and the lag.
+  const lag = FEED_LAG_MINUTES * 60 * 1000;
+  const due = timing ? Math.min(timing.at, now) + timing.period + lag : NaN;
+  const next = due > now ? due : retry;
   const old = doc ? oldAfter(doc) + 1 : NaN;
-  return new Date(old > now && old < next ? old : next);
+  const at = new Date(old > now && old < next ? old : next);
+  return Number.isNaN(at.getTime()) ? new Date(retry) : at; // a period too long for a date
 }
 
 // ---- Drawing

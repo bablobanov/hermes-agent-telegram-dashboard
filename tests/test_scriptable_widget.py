@@ -365,9 +365,11 @@ def reports(
     )
     (folder / "not-json.txt").write_text("<html>502 Bad Gateway</html>", encoding="utf-8")
     (folder / LONG_FILE).write_text(json.dumps(long_document()), encoding="utf-8")
+    for name, period in ODD_PERIODS.items():
+        (folder / f"period-{name}.json").write_text(odd_period_text(period), encoding="utf-8")
     runs = APP_RUNS + _cached_runs() + _old_runs()
     runs += [_two_widgets_run(), _query_and_case_run(), _long_fresh_run(), _long_late_run()]
-    runs += [_long_old_run(), _colliding_run()]
+    runs += [_long_old_run(), _colliding_run(), *_ahead_runs(), *_odd_period_runs()]
     drawn = [run for run, _ in NO_DATA_RUNS]
     for family in FAMILIES:
         for name, doc in docs.items():
@@ -502,6 +504,29 @@ def _long_late_run() -> dict[str, Any]:
     return phone("refresh/late", "medium", ok(LONG_FILE), now=clock(long_document(), late))
 
 
+def _ahead_runs() -> list[dict[str, Any]]:
+    """The phone's clock 3 minutes and an hour behind the server's: the data's moment ahead."""
+    return [
+        phone(f"refresh/ahead-{s}", "medium", ok(LONG_FILE), now=clock(long_document(), -s))
+        for s in (180, 3600)
+    ]
+
+
+# A period too long for a date (1e13 s) and one JSON reads as Infinity.
+ODD_PERIODS = {"huge": "1e13", "infinite": "1e309"}
+
+
+def odd_period_text(period: str) -> str:
+    """The long document with ``period`` written as it is, as a feed could send it."""
+    text = json.dumps({**long_document(), "period_seconds": 12345.5})
+    return text.replace('"period_seconds": 12345.5', f'"period_seconds": {period}')
+
+
+def _odd_period_runs() -> list[dict[str, Any]]:
+    at = clock(long_document())
+    return [phone(f"refresh/{n}", "medium", ok(f"period-{n}.json"), now=at) for n in ODD_PERIODS]
+
+
 def _long_old_run() -> dict[str, Any]:
     """A minute after the data turned old, the feed still serving it."""
     old = 2 * long_document()["period_seconds"] + 60
@@ -534,7 +559,7 @@ def refresh_after(doc: dict[str, Any] | None, started_ms: int) -> int:
         return soon
     at = int(datetime.fromisoformat(doc["collected_at"]).timestamp() * 1000)
     period = doc["period_seconds"] * 1000
-    due = at + period + FEED_LAG_MS
+    due = min(at, started_ms) + period + FEED_LAG_MS
     after = due if due > started_ms else soon
     old = at + 2 * period + 1
     return old if started_ms < old < after else after
@@ -1082,7 +1107,27 @@ def card_problems(name: str, reports: dict[str, Any]) -> list[str]:
     else:
         large = last(reports[name.replace("/medium/", "/large/")])["widget"]
         same = marks(card, fonts=False) == marks(large, fonts=False, dark=True)
+    found += bar_problems_android(card, ios if "/small/" in name else large)
     return found + fit_problems(card) + ([] if same else ["not the texts of iOS"])
+
+
+def bar_problems_android(card: dict[str, Any], ios: dict[str, Any]) -> list[str]:
+    """Android's bars against iOS's: as many, each fill the same share of its track (to a dp of
+    the narrower), the same colours in their dark ones, one fill at the track's height."""
+    mine, theirs = bars(card), bars(ios)
+    if len(mine) != len(theirs):
+        return [f"{len(mine)} bars, iOS {len(theirs)}"]
+    found = []
+    for bar, them in zip(mine, theirs, strict=True):
+        share = [b["fill"][0] / b["track"][0] if b["fill"] else 0.0 for b in (bar, them)]
+        if abs(share[0] - share[1]) > 1 / min(bar["track"][0], them["track"][0]):
+            found.append(f"a bar filled {share[0]:.2f}, iOS {share[1]:.2f}")
+        if bar["fill"] and (bar["fills"] != 1 or bar["fill"][1] != bar["track"][1]):
+            found.append(f"a fill {bar['fill']} in a track {bar['track']}")
+        dark = [night(c) for c in them["colors"] or []] or None
+        if (bar["colors"], bar["color"]) != (dark, night(them["color"])):
+            found.append(f"bar colours {bar['colors']} on {bar['color']}, want {dark}")
+    return found
 
 
 def test_android_draws_in_a_black_card_with_rounded_corners(reports: dict[str, Any]) -> None:
@@ -1612,7 +1657,8 @@ def test_the_next_run_is_asked_for_when_the_next_document_is_due_or_the_data_tur
     """A run oftener than the feed's documents draws the same data and spends the battery (the
     feed's period was 30 minutes, 21.12): the script asks for the next run when the next document
     is due, a period and two minutes after this one's moment: a minute after data of period
-    1800 s, in 31 minutes. Codex C3: ``⚠ stale`` and the muted mark are drawn at a run, so at the
+    1800 s, in 31 minutes; never later than a period and two minutes, with the data's moment
+    ahead of the phone's clock too (3 minutes, an hour). Codex C3: ``⚠ stale`` and the muted mark are drawn at a run, so at the
     first millisecond the data is older than two periods when that is sooner: a minute after
     data of period 60 s, in 60 s and 1 ms; at two periods to the second, in 1 ms; already old,
     a second later, when its next one is due. The next document late, data already old and its
@@ -1626,6 +1672,11 @@ def test_the_next_run_is_asked_for_when_the_next_document_is_due_or_the_data_tur
     assert asked(f"fresh/medium/{DEMO_FILE}") == 60_001
     assert asked("old/medium/60/at") == 1
     assert asked("refresh/long") == 1800_000 + FEED_LAG_MS - 60_000
+    # Codex 22.12: the phone's clock behind the server's must not add to the wait.
+    assert asked("refresh/ahead-180") == 1800_000 + FEED_LAG_MS
+    assert asked("refresh/ahead-3600") == 1800_000 + FEED_LAG_MS
+    assert asked("refresh/huge") == REFRESH_MS
+    assert asked("refresh/infinite") == REFRESH_MS
     assert asked("refresh/late") == REFRESH_MS
     assert asked("old/medium/60/past") == 59_000
     assert asked("refresh/old") == REFRESH_MS
