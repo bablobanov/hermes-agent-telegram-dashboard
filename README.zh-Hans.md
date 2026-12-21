@@ -119,6 +119,7 @@ Gemini · no data                    no number without billing; ⚠️ hit limit
 
 以下章节只有英文版，本译文未收录：
 
+- [On your phone's home screen](plugin/telegram_dashboard_probe/README.md#on-your-phones-home-screen)：手机主屏小组件。插件可在 `127.0.0.1` 上以 JSON 提供主屏内容（1.1.3 起，默认关闭），同一个脚本 [`widgets/scriptable/hermes-dashboard.js`](widgets/scriptable/hermes-dashboard.js) 在 iPhone 上由 Scriptable 运行，在 Android 上由 ScriptWidget 原样运行（另有 KWGT 的公式做法）。ScriptWidget 的 Keychain 由它的所有脚本共用，其中任何脚本都能读到密钥：只在 ScriptWidget 里运行你信任的脚本
 - [The plugin: the screen inside the gateway](README.md#the-plugin-the-screen-inside-the-gateway)：插件在网关内的工作流程、HTML 与纯文本两种消息形式、在网关上部署的步骤和全部设置项
   - [The cron line](README.md#the-cron-line)：cron 行的数据来源和失败判定规则
   - [Connected but deaf: the Telegram line](README.md#connected-but-deaf-the-telegram-line)：Telegram 行，如何判断适配器已连接却收不到更新、发不出消息
