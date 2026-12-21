@@ -99,6 +99,7 @@ SOME_DAY = "2026-12-15T09:00:00+00:00"
 # Where a redirect of the feed's address leads: a login page of another host.
 ELSEWHERE = "https://login.example/sign-in"
 REFRESH_MS = 5 * 60 * 1000
+FEED_LAG_MS = 2 * 60 * 1000  # how long after its moment and a period the next document is out
 # ``telegram`` has no colours of its own: the widget is white, or the grey of iOS's own widgets.
 SYSTEM_BG = "dynamic(#ffffff,#1c1c1e)"
 # The screen's words for a cron state without counts.
@@ -364,12 +365,16 @@ def reports(
     )
     (folder / "not-json.txt").write_text("<html>502 Bad Gateway</html>", encoding="utf-8")
     (folder / LONG_FILE).write_text(json.dumps(long_document()), encoding="utf-8")
-    runs = [run for run, _ in NO_DATA_RUNS] + APP_RUNS + _cached_runs() + _old_runs()
-    runs += [_two_widgets_run(), _query_and_case_run(), _long_fresh_run(), _colliding_run()]
+    for name, period in ODD_PERIODS.items():
+        (folder / f"period-{name}.json").write_text(odd_period_text(period), encoding="utf-8")
+    runs = APP_RUNS + _cached_runs() + _old_runs()
+    runs += [_two_widgets_run(), _query_and_case_run(), _long_fresh_run(), _long_late_run()]
+    runs += [_long_old_run(), _colliding_run(), *_ahead_runs(), *_odd_period_runs()]
+    drawn = [run for run, _ in NO_DATA_RUNS]
     for family in FAMILIES:
         for name, doc in docs.items():
-            runs.append(phone(f"fresh/{family}/{name}", family, ok(name), now=clock(doc)))
-            runs.append(
+            drawn.append(phone(f"fresh/{family}/{name}", family, ok(name), now=clock(doc)))
+            drawn.append(
                 phone(
                     f"stale/{family}/{name}",
                     family,
@@ -380,7 +385,9 @@ def reports(
                     now=clock(doc),
                 )
             )
-    return run_stub(SCRIPT, folder, runs)
+    # The same phones on Android (ScriptWidget): the test of the card compares the two.
+    android = [{**run, "name": f"android/{run['name']}", "system": "Android"} for run in drawn]
+    return run_stub(SCRIPT, folder, runs + drawn + android)
 
 
 def long_document() -> dict[str, Any]:
@@ -491,6 +498,41 @@ def _long_fresh_run() -> dict[str, Any]:
     return phone("refresh/long", "medium", ok(LONG_FILE), now=clock(long_document()))
 
 
+def _long_late_run() -> dict[str, Any]:
+    """Three minutes after the next document was due, the feed still serving this one."""
+    late = long_document()["period_seconds"] + FEED_LAG_MS / 1000 + 180
+    return phone("refresh/late", "medium", ok(LONG_FILE), now=clock(long_document(), late))
+
+
+def _ahead_runs() -> list[dict[str, Any]]:
+    """The phone's clock 3 minutes and an hour behind the server's: the data's moment ahead."""
+    return [
+        phone(f"refresh/ahead-{s}", "medium", ok(LONG_FILE), now=clock(long_document(), -s))
+        for s in (180, 3600)
+    ]
+
+
+# A period too long for a date (1e13 s) and one JSON reads as Infinity.
+ODD_PERIODS = {"huge": "1e13", "infinite": "1e309"}
+
+
+def odd_period_text(period: str) -> str:
+    """The long document with ``period`` written as it is, as a feed could send it."""
+    text = json.dumps({**long_document(), "period_seconds": 12345.5})
+    return text.replace('"period_seconds": 12345.5', f'"period_seconds": {period}')
+
+
+def _odd_period_runs() -> list[dict[str, Any]]:
+    at = clock(long_document())
+    return [phone(f"refresh/{n}", "medium", ok(f"period-{n}.json"), now=at) for n in ODD_PERIODS]
+
+
+def _long_old_run() -> dict[str, Any]:
+    """A minute after the data turned old, the feed still serving it."""
+    old = 2 * long_document()["period_seconds"] + 60
+    return phone("refresh/old", "medium", ok(LONG_FILE), now=clock(long_document(), old))
+
+
 def last(report: dict[str, Any]) -> dict[str, Any]:
     invocation: dict[str, Any] = report["invocations"][-1]
     return invocation
@@ -508,14 +550,19 @@ def sent(report: dict[str, Any]) -> list[tuple[str, dict[str, str]]]:
 
 
 def refresh_after(doc: dict[str, Any] | None, started_ms: int) -> int:
-    """Codex C3: the moment the script asks iOS for its next run: five minutes on, or the first
-    millisecond the document is older than two periods when that is sooner and still ahead."""
+    """The moment the script asks the phone for its next run: when the feed's next document is
+    due (a period and FEED_LAG_MS after this one's moment), five minutes on when that is past;
+    Codex C3: the first millisecond the document is older than two periods when that is sooner
+    and still ahead."""
     soon = started_ms + REFRESH_MS
     if doc is None or doc["collected_at"] is None:
         return soon
     at = int(datetime.fromisoformat(doc["collected_at"]).timestamp() * 1000)
-    old = at + 2 * doc["period_seconds"] * 1000 + 1
-    return old if started_ms < old < soon else soon
+    period = doc["period_seconds"] * 1000
+    due = min(at, started_ms) + period + FEED_LAG_MS
+    after = due if due > started_ms else soon
+    old = at + 2 * period + 1
+    return old if started_ms < old < after else after
 
 
 def bearer(key: str) -> dict[str, str]:
@@ -655,9 +702,11 @@ def hermes_line(doc: dict[str, Any]) -> str | None:
     hermes = doc["hermes"]
     if hermes is None or not (hermes["running"] or hermes["latest"]):
         return None
-    line = f"Hermes {hermes['running']}" if hermes["running"] else "Hermes"
-    behind = hermes["behind"] or 0
-    return f"{line} · {hermes['latest']} available" if behind > 0 and hermes["latest"] else line
+    line = f"🤖 Hermes {hermes['running']}" if hermes["running"] else "🤖 Hermes"
+    behind = hermes["behind"]
+    if behind is not None and behind > 0 and hermes["latest"]:
+        return f"{line} → {hermes['latest']}"  # as the Telegram screen words it
+    return f"{line} ✓" if behind == 0 and hermes["running"] else line
 
 
 def cron_line(doc: dict[str, Any], paused: bool = False) -> str | None:
@@ -745,11 +794,11 @@ def type_size(node: dict[str, Any]) -> float:
     return float(match.group(1))
 
 
-def height(node: dict[str, Any], across: bool = False) -> float:
+def height(node: dict[str, Any], across: bool = False, line: float = LINE_HEIGHT) -> float:
     """The height ``node`` takes by the budget; ``across``: in a horizontal stack, where a spacer
-    takes width, not height."""
+    takes width, not height; ``line``: a line's height in its type (Android's is taller)."""
     if node["type"] in ("text", "date"):
-        return LINE_HEIGHT * type_size(node)
+        return line * type_size(node)
     if node["type"] == "spacer":
         return 0 if across else (FLEXIBLE if node["length"] is None else node["length"])
     size = node.get("size")
@@ -757,9 +806,9 @@ def height(node: dict[str, Any], across: bool = False) -> float:
         return size[1]
     children = node["children"]
     if node["type"] == "stack" and node["layout"] == "h":
-        return max((height(child, across=True) for child in children), default=0)
+        return max((height(child, True, line) for child in children), default=0)
     gaps = (node["spacing"] or 0) * max(len(children) - 1, 0)
-    return sum(height(child) for child in children) + gaps
+    return sum(height(child, False, line) for child in children) + gaps
 
 
 def row_width(row: dict[str, Any]) -> float | None:
@@ -908,6 +957,290 @@ def test_a_clear_background_is_clear_in_every_size_over_any_theme(
     got = run_stub(script, tmp_path, runs)
     backgrounds = {f: last(got[f"clear/{f}"])["widget"]["background"] for f in FAMILIES}
     assert backgrounds == dict.fromkeys(FAMILIES, "#00000000")
+
+
+CLEAR = "#00000000"
+CARD_RADIUS = 20  # the card that holds the lines on Android (ScriptWidget)
+SHADE = "59"  # its opacity there, 0.35: picked by eye on a home screen (21.12)
+NO_PADDING = [0, 0, 0, 0]
+FLEX = {"type": "spacer", "length": None}
+GAP = {"type": "gap"}  # what a stack's spacing puts between two of its children
+MAX_SLOTS = 10  # RemoteViews' children of a column; ScriptWidget nests the slots past the ninth
+# Inside the card of the three rows of a Xiaomi's home screen (21.12): a widget of 343 by 283 dp
+# less the card's padding (14 and 12 a side); a line there is about 1.37 of its type (10.2 sp
+# took 14 dp).
+ANDROID_INSIDE = (315, 259)
+ANDROID_LINE = 1.37
+# A character's width in ems on that Xiaomi (MiSans), from its widget 21.12: "⚠ 100%" in bold at
+# 10.2 took 40 dp, "Claude week" at 10.2 took 58.
+EM = {"bold": 0.66, "regular": 0.53}
+
+
+def text_width(node: dict[str, Any]) -> float:
+    """About how wide a text is drawn on that Xiaomi, in dp."""
+    em = EM["bold"] if (node["font"] or "").startswith("bold") else EM["regular"]
+    return len(node["text"]) * em * type_size(node)
+
+
+def tree_nodes(node: dict[str, Any], kind: str) -> list[dict[str, Any]]:
+    """Every node of ``kind`` in a widget tree, ``node`` itself included."""
+    found = [node] if node["type"] == kind else []
+    for child in node.get("children", []):
+        found += tree_nodes(child, kind)
+    return found
+
+
+def night(colour: str | None) -> str | None:
+    """The dark one of a colour that follows the phone's theme (iOS's ``dynamic``), as Android
+    always draws; any other colour as it is."""
+    if colour and colour.startswith("dynamic("):
+        return colour[len("dynamic(") : -1].split(",")[1]
+    return colour
+
+
+def bare(node: dict[str, Any], dark: bool = False) -> dict[str, Any]:
+    """The tree without the texts' ``minimumScaleFactor``: what iOS and Android draw alike;
+    ``dark``: its colours as Android draws them."""
+    kept = {key: value for key, value in node.items() if key != "scale"}
+    if dark and "color" in kept:
+        kept["color"] = night(kept["color"])
+    if "children" in node:
+        kept["children"] = [bare(child, dark) for child in node["children"]]
+    return kept
+
+
+def marks(node: dict[str, Any], fonts: bool = True, dark: bool = False) -> list[tuple[Any, ...]]:
+    """The texts and dates of a tree in its order, each with its colour (``dark``: as Android
+    draws it) and font."""
+    if node["type"] in ("text", "date"):
+        mark = (
+            node.get("text", node.get("date_ms")),
+            night(node["color"]) if dark else node["color"],
+        )
+        return [(*mark, node["font"]) if fonts else mark]
+    return [mark for child in node.get("children", []) for mark in marks(child, fonts, dark)]
+
+
+def shaded(ios_background: str) -> str:
+    """Android's card under what iOS draws opaque: black for the system's grey, a theme's own
+    colour, at SHADE."""
+    return f"#000000{SHADE}" if ios_background == SYSTEM_BG else f"{ios_background}{SHADE}"
+
+
+def slots(stack: dict[str, Any]) -> list[dict[str, Any]]:
+    """A stack's children with the gaps its spacing puts between them, as ScriptWidget lays
+    them out in one row or column."""
+    out: list[dict[str, Any]] = []
+    for child in stack["children"]:
+        out += [GAP, child] if out and stack["spacing"] else [child]
+    return out
+
+
+def weight_trap(column: list[dict[str, Any]]) -> bool:
+    """Whether ScriptWidget's column of these slots shares its free height between a flexible
+    spacer and the inner column it nests the slots past the ninth in that holds one too (Glance's
+    weights): the inner column's lines are then cut short, as large's limits were (21.12)."""
+    if len(column) <= MAX_SLOTS:
+        return False
+    direct, rest = column[: MAX_SLOTS - 1], column[MAX_SLOTS - 1 :]
+    return (FLEX in direct and FLEX in rest) or weight_trap(rest)
+
+
+def is_fill(nodes: list[dict[str, Any]]) -> bool:
+    """The end of "No data"'s card on Android: a row holding only a flexible spacer (it takes the
+    card across the widget), then a flexible spacer (down to the widget's foot)."""
+    if len(nodes) != 2:
+        return False
+    row, spacer = nodes
+    return row["type"] == "stack" and row["children"] == [FLEX] and spacer == FLEX
+
+
+def fit_problems(card: dict[str, Any]) -> list[str]:
+    """One flexible spacer, above the foot (the footer's line, the moment) or last without one;
+    a share and a reset within their columns (a text never shrinks on Android); rows of fixed
+    parts within ANDROID_INSIDE's width."""
+    children, found = card["children"], []
+    flexible = [i for i, child in enumerate(children) if child == FLEX]
+    if len(flexible) != 1 or flexible[0] < len(children) - 2:
+        found.append(f"flexible spacers at {flexible}, not one above the foot")
+    cells = [c for c in tree_nodes(card, "stack") if c["size"] and c["children"][:1] == [FLEX]]
+    for cell in cells:
+        for text in tree_nodes(cell, "text"):
+            if text_width(text) > cell["size"][0]:
+                found.append(f"{text['text']!r} runs past its {cell['size'][0]}-dp column")
+    widths = [row_width(child) for child in children if child["type"] == "stack"]
+    found += [f"a row of {w} dp" for w in widths if w and w > ANDROID_INSIDE[0]]
+    return found
+
+
+def card_problems(name: str, reports: dict[str, Any]) -> list[str]:
+    """How the Android widget of run ``name`` differs from its iOS one beyond the card
+    (``[]``: it does not); medium and large draw large's texts in their own type."""
+    ios, android = last(reports[name])["widget"], last(reports[f"android/{name}"])["widget"]
+    if (android["background"], android["padding"]) != (CLEAR, NO_PADDING):
+        return [f"the widget has {android['background']} and padding {android['padding']}"]
+    if len(android["children"]) != 1:
+        return ["not one card"]
+    card = android["children"][0]
+    keys = ("type", "layout", "radius", "border", "background", "padding")
+    own = [card[key] for key in keys]
+    want = ["stack", "v", CARD_RADIUS, None, shaded(ios["background"]), ios["padding"]]
+    found = [] if own == want else [f"the card is {own}, not {want}"]
+    if "dynamic(" in json.dumps(android):
+        found.append("a colour that follows the phone's theme: Android's are the dark ones")
+    if any(stack["border"] for stack in tree_nodes(android, "stack")):
+        found.append("a border: ScriptWidget draws a bordered stack's lines in no height")
+    if weight_trap(slots(card)):
+        found.append("a flexible spacer shares the height with an inner column of lines")
+    if {date["style"] for date in tree_nodes(card, "date")} - {"time"}:
+        found.append("an age: ScriptWidget writes it down when it draws, not its time")
+    scales = [n["scale"] for kind in ("text", "date") for n in tree_nodes(card, kind)]
+    if any(scale is not None for scale in scales):
+        found.append(f"a text may shrink: {sorted(set(map(str, scales)))}")
+    if name.startswith("no-data/"):
+        lines = [bare(child) for child in card["children"]]
+        if not is_fill(lines[-2:]) or lines[:-2] != [bare(c, dark=True) for c in ios["children"]]:
+            found.append("not iOS's lines and a row and a spacer that stretch the card")
+        return found
+    if "/small/" in name:
+        same = marks(card) == marks(ios, dark=True)
+    else:
+        large = last(reports[name.replace("/medium/", "/large/")])["widget"]
+        same = marks(card, fonts=False) == marks(large, fonts=False, dark=True)
+    found += bar_problems_android(card, ios if "/small/" in name else large)
+    return found + fit_problems(card) + ([] if same else ["not the texts of iOS"])
+
+
+def bar_problems_android(card: dict[str, Any], ios: dict[str, Any]) -> list[str]:
+    """Android's bars against iOS's: as many, each fill the same share of its track (to a dp of
+    the narrower), the same colours in their dark ones, one fill at the track's height."""
+    mine, theirs = bars(card), bars(ios)
+    if len(mine) != len(theirs):
+        return [f"{len(mine)} bars, iOS {len(theirs)}"]
+    found = []
+    for bar, them in zip(mine, theirs, strict=True):
+        share = [b["fill"][0] / b["track"][0] if b["fill"] else 0.0 for b in (bar, them)]
+        if abs(share[0] - share[1]) > 1 / min(bar["track"][0], them["track"][0]):
+            found.append(f"a bar filled {share[0]:.2f}, iOS {share[1]:.2f}")
+        if bar["fill"] and (bar["fills"] != 1 or bar["fill"][1] != bar["track"][1]):
+            found.append(f"a fill {bar['fill']} in a track {bar['track']}")
+        dark = [night(c) for c in them["colors"] or []] or None
+        if (bar["colors"], bar["color"]) != (dark, night(them["color"])):
+            found.append(f"bar colours {bar['colors']} on {bar['color']}, want {dark}")
+    return found
+
+
+def test_android_draws_in_a_black_card_with_rounded_corners(reports: dict[str, Any]) -> None:
+    """ScriptWidget (Android; tried on a Xiaomi with HyperOS 21.12) draws a widget square: there
+    the lines go in a card with rounded corners and the background at 0.35, black for the
+    system's grey, with no border (ScriptWidget's greyed the card and drew its lines in no
+    height, 21.12), over a widget of no colour and no padding, in the dark colours whatever the
+    phone's theme, for every document in every size, fresh, from a stale cache and with no
+    data. A text never shrinks there (ScriptWidget draws a text that may shrink as a
+    picture of its own width, and the age stuck to the headline). "No data" draws iOS's lines,
+    small iOS's texts; medium (three rows of a home screen: large starts at 300 dp) and large draw
+    large's texts, as the Telegram screen. One flexible spacer, above the foot: no column shares
+    its height between a flexible spacer and lines it nests, as large's limits were cut (21.12)."""
+    names = [n for n in reports if n.startswith(("fresh/", "stale/", "no-data/"))]
+    problems = [f"{name}: {problem}" for name in names for problem in card_problems(name, reports)]
+    assert names and not problems, failed(problems)
+    ios = [n for n in tree_nodes(last(reports[names[0]])["widget"], "text")]
+    assert ios and all(n["scale"] == 0.75 for n in ios), "an iOS text that may not shrink"
+
+
+def test_android_fits_three_rows_fresh_and_stale_roomy_and_full(
+    docs: dict[str, dict[str, Any]], tmp_path: Path
+) -> None:
+    """Android's one widget, three rows of a Xiaomi's home screen (medium): every mix of notes
+    (0-3), screen lines (0-2) and windows (0-9), fresh and from the cache with ``⚠ stale``, all
+    of large's lines within ANDROID_INSIDE by Android's taller line, the footer one line."""
+    cases, runs = {}, []
+    for notes in range(4):
+        for screen in range(3):
+            for windows in range(10):
+                name = f"n{notes}-s{screen}-w{windows}"
+                doc = large_doc(docs[DEMO_FILE], notes, screen, windows)
+                (tmp_path / name).write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
+                cases[name] = doc
+                at, android = clock(doc), {"system": "Android"}
+                runs.append(phone(f"fresh/{name}", "medium", ok(name), now=at, **android))
+                stale = {"times": 2, "minutes_between": STALE_MINUTES, "now": at, **android}
+                runs.append(phone(f"stale/{name}", "medium", ok(name), OFFLINE, **stale))
+    got, problems = run_stub(SCRIPT, tmp_path, runs), []
+    for run_name, report in got.items():
+        doc, run = cases[run_name.partition("/")[2]], last(report)
+        card = run["widget"]["children"][0]
+        found = [f"error: {error}" for error in report["errors"]] + fit_problems(card)
+        if height(card, line=ANDROID_LINE) > ANDROID_INSIDE[1]:
+            found.append(f"height {height(card, line=ANDROID_LINE):.1f} > {ANDROID_INSIDE[1]}")
+        footer = [hermes_line(doc), cron_line(doc, paused=True)]
+        if run["texts"][-2:] != footer:
+            found.append(f"the footer {run['texts'][-2:]}, not {footer}")
+        problems += [f"{run_name}: {problem}" for problem in found]
+    assert not problems, failed(problems)
+    assert "+3 more" in last(got["fresh/n3-s2-w9"])["texts"]
+
+
+def test_a_number_background_is_the_themes_at_that_opacity(
+    docs: dict[str, dict[str, Any]], tmp_path: Path
+) -> None:
+    """``BACKGROUND = 0.6``: the theme's background at that opacity, a theme's own colour and the
+    system's grey for ``telegram`` (and "No data"), on iOS and in Android's card (black there);
+    a number past 1 is opaque."""
+    source = SCRIPT.read_text(encoding="utf-8")
+    assert source.count(THEME_BACKGROUND) == 1, "the script no longer sets BACKGROUND in one line"
+    for value, alpha in (("0.6", "99"), ("2", "")):
+        script = tmp_path / f"background-{value}.js"
+        script.write_text(
+            source.replace(THEME_BACKGROUND, f"const BACKGROUND = {value};"), encoding="utf-8"
+        )
+        names = [DEMO_FILE, f"s{DEMO_STATE:02d}-telegram.json"]
+        for name in names:
+            (tmp_path / name).write_text(json.dumps(docs[name], ensure_ascii=False), "utf-8")
+        runs = [
+            phone(f"{system}/{name}", "medium", ok(name), now=clock(docs[name]), system=system)
+            for system in ("iOS", "Android")
+            for name in names
+        ]
+        runs += [phone(f"{s}/no-key", "medium", keychain={}, system=s) for s in ("iOS", "Android")]
+        got = run_stub(script, tmp_path, runs)
+        assert not [r["errors"] for r in got.values() if r["errors"]], value
+        theme = docs[DEMO_FILE]["theme"]["colors"]["bg"]
+        greys = {"iOS": f"dynamic(#ffffff{alpha},#1c1c1e{alpha})", "Android": f"#000000{alpha}"}
+        for system, grey in greys.items():
+            want = {DEMO_FILE: f"{theme}{alpha}", names[1]: grey, "no-key": grey}
+            for name, colour in want.items():
+                widget = last(got[f"{system}/{name}"])["widget"]
+                drawn = widget if system == "iOS" else widget["children"][0]
+                assert drawn["background"] == colour, (value, system, name)
+
+
+OPEN_URL_LINE = 'const OPEN_URL = "";'
+
+
+def test_a_tap_opens_open_url_and_without_one_runs_the_script(
+    docs: dict[str, dict[str, Any]], tmp_path: Path
+) -> None:
+    """``OPEN_URL`` (the chat with the agent in Telegram): the widget's ``url``, which a tap
+    opens in Scriptable and in ScriptWidget alike, with data and with none; empty, the widget
+    has none and a tap runs the script."""
+    source = SCRIPT.read_text(encoding="utf-8")
+    assert source.count(OPEN_URL_LINE) == 1, "the script no longer sets OPEN_URL in one line"
+    chat = "https://t.me/example_bot"
+    (tmp_path / DEMO_FILE).write_text(json.dumps(docs[DEMO_FILE], ensure_ascii=False), "utf-8")
+    for setting, url in ((f" {chat} ", chat), ("", None)):
+        script = tmp_path / f"open-{url is not None}.js"
+        line = f"const OPEN_URL = {json.dumps(setting)};"
+        script.write_text(source.replace(OPEN_URL_LINE, line), encoding="utf-8")
+        runs = []
+        for system in ("iOS", "Android"):
+            at = clock(docs[DEMO_FILE])
+            runs.append(phone(f"{system}/data", "medium", ok(DEMO_FILE), now=at, system=system))
+            runs.append(phone(f"{system}/no-key", "medium", keychain={}, system=system))
+        got = run_stub(script, tmp_path, runs)
+        assert not [r["errors"] for r in got.values() if r["errors"]], setting
+        urls = {name: last(report)["widget"]["url"] for name, report in got.items()}
+        assert urls == dict.fromkeys(urls, url), setting
 
 
 WORKS_LINE = "✓\xa0Gateway ✓\xa0Telegram ✓\xa0Backup ✓\xa0Drift ✓\xa0Cron"
@@ -1318,14 +1651,18 @@ def test_the_query_and_the_host_s_case_name_the_same_address(reports: dict[str, 
     assert len({digest(URL), digest(URL_B), digest(f"{URL}/x")}) == 3
 
 
-def test_the_next_run_is_asked_for_when_the_data_turns_old_if_that_is_sooner(
+def test_the_next_run_is_asked_for_when_the_next_document_is_due_or_the_data_turns_old(
     reports: dict[str, Any],
 ) -> None:
-    """Codex C3: ``⚠ stale`` and the muted mark are drawn at a run, and iOS runs the script when
-    it decides. So the script asks for the next run five minutes on, or at the first millisecond
-    the data is older than two periods when that is sooner: a minute after data of period 60 s,
-    in 60 s and 1 ms; at two periods to the second, in 1 ms. Data of period 1800 s, data already
-    old, a document with no moment and no document at all: in five minutes."""
+    """A run oftener than the feed's documents draws the same data and spends the battery (the
+    feed's period was 30 minutes, 21.12): the script asks for the next run when the next document
+    is due, a period and two minutes after this one's moment: a minute after data of period
+    1800 s, in 31 minutes; never later than a period and two minutes, with the data's moment
+    ahead of the phone's clock too (3 minutes, an hour). Codex C3: ``⚠ stale`` and the muted mark are drawn at a run, so at the
+    first millisecond the data is older than two periods when that is sooner: a minute after
+    data of period 60 s, in 60 s and 1 ms; at two periods to the second, in 1 ms; already old,
+    a second later, when its next one is due. The next document late, data already old and its
+    next one late, a document with no moment and no document at all: in five minutes."""
 
     def asked(name: str) -> int:
         run = last(reports[name])
@@ -1334,8 +1671,15 @@ def test_the_next_run_is_asked_for_when_the_data_turns_old_if_that_is_sooner(
 
     assert asked(f"fresh/medium/{DEMO_FILE}") == 60_001
     assert asked("old/medium/60/at") == 1
-    assert asked("refresh/long") == REFRESH_MS
-    assert asked("old/medium/60/past") == REFRESH_MS
+    assert asked("refresh/long") == 1800_000 + FEED_LAG_MS - 60_000
+    # Codex 22.12: the phone's clock behind the server's must not add to the wait.
+    assert asked("refresh/ahead-180") == 1800_000 + FEED_LAG_MS
+    assert asked("refresh/ahead-3600") == 1800_000 + FEED_LAG_MS
+    assert asked("refresh/huge") == REFRESH_MS
+    assert asked("refresh/infinite") == REFRESH_MS
+    assert asked("refresh/late") == REFRESH_MS
+    assert asked("old/medium/60/past") == 59_000
+    assert asked("refresh/old") == REFRESH_MS
     assert asked("old/waiting") == REFRESH_MS
     assert asked("no-data/no-key") == REFRESH_MS
 
