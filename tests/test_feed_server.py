@@ -174,9 +174,12 @@ def test_an_idle_connection_does_not_hold_others(server: feed_server.FeedServer)
         assert time.monotonic() - started < 1.0
 
 
-def test_a_short_key_and_a_bad_port_are_refused(caplog: pytest.LogCaptureFixture):
+def test_a_short_key_and_a_bad_port_are_refused(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+):
+    monkeypatch.setenv("HERMES_DASHBOARD_FEED_KEY", "short")
     with caplog.at_level(logging.WARNING, logger=LOGGER):
-        assert feed_server.read_key({"HERMES_DASHBOARD_FEED_KEY": "short"}) is None
+        assert feed_server.read_key() is None
     assert "short" not in caplog.text
     assert [r.levelno for r in caplog.records] == [logging.WARNING]
     assert "32" in caplog.text and feed_server.KEY_ENV in caplog.text
@@ -203,25 +206,35 @@ def test_a_busy_port_is_a_warning_not_an_error(
 # ----------------------------------------------------------------------------- the key
 
 
-def test_a_long_enough_key_is_read_stripped(caplog: pytest.LogCaptureFixture):
+def test_a_long_enough_key_is_read_stripped(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+):
+    """On a gateway that serves one profile the lookup reads the process environment, with the
+    engine (nothing multiplexed here) and without it."""
     with caplog.at_level(logging.WARNING, logger=LOGGER):
-        assert feed_server.read_key({"HERMES_DASHBOARD_FEED_KEY": f"  {KEY}\n"}) == KEY
-        assert feed_server.read_key({"HERMES_DASHBOARD_FEED_KEY": "k" * 32}) == "k" * 32
-        assert feed_server.read_key({}) is None  # absent: the caller says how to set it
-        assert feed_server.read_key({"HERMES_DASHBOARD_FEED_KEY": "  \n"}) is None
+        for value, key in ((f"  {KEY}\n", KEY), ("k" * 32, "k" * 32), ("  \n", None)):
+            monkeypatch.setenv(feed_server.KEY_ENV, value)
+            assert feed_server.read_key() == key
+        monkeypatch.delenv(feed_server.KEY_ENV)
+        assert feed_server.read_key() is None  # absent: the caller says how to set it
     assert caplog.records == []
-    assert feed_server.read_key({"HERMES_DASHBOARD_FEED_KEY": " " + "k" * 31 + " "}) is None
+    monkeypatch.setenv(feed_server.KEY_ENV, " " + "k" * 31 + " ")
+    assert feed_server.read_key() is None
 
 
-def test_the_key_is_read_from_the_variable_key_env_names(caplog: pytest.LogCaptureFixture):
+def test_the_key_is_read_from_the_variable_key_env_names(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+):
     """Ruling R12: the setting's ``key_env`` names the variable; the default one is not read
     then, and a short key's warning names the variable it came from."""
-    environ = {"PHONE_FEED_KEY": f" {KEY} ", feed_server.KEY_ENV: "d" * 64}
-    assert feed_server.read_key(environ, "PHONE_FEED_KEY") == KEY
-    assert feed_server.read_key({feed_server.KEY_ENV: KEY}, "PHONE_FEED_KEY") is None
+    monkeypatch.setenv(feed_server.KEY_ENV, "d" * 64)
+    monkeypatch.delenv("PHONE_FEED_KEY", raising=False)
+    assert feed_server.read_key("PHONE_FEED_KEY") is None
+    monkeypatch.setenv("PHONE_FEED_KEY", f" {KEY} ")
+    assert feed_server.read_key("PHONE_FEED_KEY") == KEY
+    monkeypatch.setenv("PHONE_FEED_KEY", "short")
     with caplog.at_level(logging.WARNING, logger=LOGGER):
-        short = {"PHONE_FEED_KEY": "short", feed_server.KEY_ENV: KEY}
-        assert feed_server.read_key(short, "PHONE_FEED_KEY") is None
+        assert feed_server.read_key("PHONE_FEED_KEY") is None
     assert "PHONE_FEED_KEY must be 32 characters or more" in caplog.text
     assert "short" not in caplog.text and feed_server.KEY_ENV not in caplog.text
 
