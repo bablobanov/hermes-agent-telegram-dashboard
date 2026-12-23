@@ -209,8 +209,8 @@ def test_a_busy_port_is_a_warning_not_an_error(
 def test_a_long_enough_key_is_read_stripped(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ):
-    """On a gateway that serves one profile the lookup reads the process environment, with the
-    engine (nothing multiplexed here) and without it."""
+    """On a gateway that multiplexes no profiles the lookup reads the process environment, with
+    the engine and without it."""
     with caplog.at_level(logging.WARNING, logger=LOGGER):
         for value, key in ((f"  {KEY}\n", KEY), ("k" * 32, "k" * 32), ("  \n", None)):
             monkeypatch.setenv(feed_server.KEY_ENV, value)
@@ -248,6 +248,14 @@ def test_key_env_is_a_variable_name_and_never_a_bot_token_s():
         assert feed_server.key_env_problem(value) == "key_env is not a variable name", value
     for name in ("TELEGRAM_BOT_TOKEN", "HERMES_DASHBOARD_BOT_TOKEN", "my_bot_token"):
         assert feed_server.key_env_problem(name) == "key_env names a bot token variable", name
+
+
+def test_key_env_is_never_a_variable_hermes_shares_between_profiles():
+    """``get_secret`` answers these names from the process environment in any profile's scope, so
+    one key would open every profile's feed again (hermes-agent#174106)."""
+    for name in ("HERMES_TELEGRAM_FEED_KEY", "HERMES_KANBAN_FEED_KEY", "TERMINAL_FEED_KEY"):
+        problem = feed_server.key_env_problem(name)
+        assert problem == "key_env names a variable Hermes shares between profiles", name
 
 
 def test_a_port_is_an_int_from_1024_to_65535():

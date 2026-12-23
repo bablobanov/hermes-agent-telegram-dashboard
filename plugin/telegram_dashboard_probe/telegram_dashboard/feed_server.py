@@ -52,6 +52,10 @@ FEED_PATH = "/v1/feed"
 KEY_ENV = "HERMES_DASHBOARD_FEED_KEY"
 HOST = "127.0.0.1"
 MIN_KEY_LENGTH = 32
+# Hermes keeps variables of these names for the whole process: ``get_secret`` answers them from the
+# process environment in any profile's scope, so a key under one would open every profile's feed.
+SHARED_PREFIXES = ("HERMES_KANBAN_", "HERMES_TELEGRAM_", "TERMINAL_")
+SHARED_REFUSAL = "key_env names a variable Hermes shares between profiles"
 SOCKET_TIMEOUT_SECONDS = 5.0
 HOLDER_MODULE = "_telegram_dashboard_probe_feed"
 THREAD_NAME = "telegram-dashboard-feed"
@@ -71,8 +75,12 @@ def valid_port(value: object) -> int | None:
 def key_env_problem(name: object) -> str | None:
     """Why ``name`` cannot be the setting's ``key_env``, by the rule and in the words of a
     ``limits_sources`` entry's (``external.variable_problem``): not a variable name, or a bot
-    token's variable. ``None`` when it can name the key's variable."""
-    return variable_problem(name)
+    token's variable; and, for the feed alone, a variable Hermes shares between profiles
+    (``SHARED_PREFIXES``, 1.1.4). ``None`` when it can name the key's variable."""
+    problem = variable_problem(name)
+    if problem is None and str(name).startswith(SHARED_PREFIXES):
+        return SHARED_REFUSAL
+    return problem
 
 
 def read_key(name: str = KEY_ENV) -> str | None:

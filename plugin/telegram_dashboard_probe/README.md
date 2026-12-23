@@ -228,12 +228,14 @@ setting `feed` and a key the plugin listens on no port and behaves as 1.1.2.
    `key_env` names the environment variable the key is read from; `HERMES_DASHBOARD_FEED_KEY`
    is also the default, and writing it out is what keeps the key out of the agent's terminal
    ("Secrets"). Like a `limits_sources` entry's `key_env`, it must be a variable name and never
-   a bot token's variable; anything else turns the feed off with a warning.
+   a bot token's variable, nor, since 1.1.4, one Hermes shares between profiles
+   (`HERMES_TELEGRAM_*`, `HERMES_KANBAN_*`, `TERMINAL_*`); anything else turns the feed off with
+   a warning.
 2. Make a key with `openssl rand -hex 32` and put it into the gateway's environment under the
    name `key_env` gives, `HERMES_DASHBOARD_FEED_KEY=<the 64 characters>`, for example in the
-   `.env` of `HERMES_HOME`, which Hermes loads at start. On a gateway that serves several
-   profiles, a served profile's key goes into that profile's own `.env` ("How the plugin
-   answers"). The key must have 32 characters or more. Hex, because the key may travel in the
+   `.env` of `HERMES_HOME`, which Hermes loads at start. On a gateway that multiplexes profiles, a
+   served profile's key goes into that profile's own `.env`, and the launch profile gets no feed
+   when the gateway starts ("How the plugin answers" says why). The key must have 32 characters or more. Hex, because the key may travel in the
    address (`?key=`), where a `+` reads as a space.
 3. Restart the gateway. Once its Telegram adapter connects, the plugin logs
    `feed: serving on loopback port 8787` at INFO: in Hermes' own log,
@@ -253,9 +255,10 @@ no key, or one shorter than 32 characters (`feed: set HERMES_DASHBOARD_FEED_KEY 
 to serve the feed`, with the variable `key_env` names), a key Hermes refuses to look up
 (`feed: HERMES_DASHBOARD_FEED_KEY not read (key not readable outside a profile scope); the feed
 is off`), a `feed` that is not a mapping, a port that is not a whole number from 1024 to 65535, a
-`key_env` that is not a variable name or names a bot token's variable
-(`probe: feed key_env is not a variable name; the feed is off`), a port another program holds (`feed: port 8787 not bound: EADDRINUSE`). An unknown theme is
-`telegram`, with a warning.
+`key_env` that is not a variable name, or names a bot token's variable or one Hermes shares
+between profiles (`probe: feed key_env is not a variable name; the feed is off`), a port another
+program holds (`feed: port 8787 not bound: EADDRINUSE`). An unknown theme is `telegram`, with a
+warning.
 
 How the plugin answers:
 
@@ -279,14 +282,17 @@ How the plugin answers:
   logged, leaves the message alone and gives `Dashboard data unavailable` with
   `feed not built: <the exception's class>`; when even that cannot be built, the last document
   stays
-- on a gateway that serves several profiles, each profile whose settings have `feed` serves its
-  own screen, needs a port of its own and opens with its own key only: since 1.1.4 the key is
-  looked up with Hermes' `agent.secret_scope.get_secret`, as a `limits_sources` key is, in the
-  scope of the profile the feed belongs to (its own `.env`), never in the gateway process's
-  environment. A profile with no key of its own has no feed, and neither has one whose lookup
-  Hermes refuses. That is the launch profile there: Hermes connects its adapter outside any
-  profile scope ("Secrets", "Scope"). A gateway that serves one profile reads the process
-  environment, as before
+- on a gateway that multiplexes profiles, each profile whose settings have `feed` serves its own
+  screen, needs a port of its own and opens with its own key only: since 1.1.4 the key is looked
+  up with Hermes' `agent.secret_scope.get_secret`, as a `limits_sources` key is, in the scope of
+  the profile the feed belongs to (its own `.env`). A profile with no key of its own has no feed,
+  and neither has one whose lookup Hermes refuses: the launch profile, whose adapter Hermes
+  connects outside any profile scope when the gateway starts ("Secrets", "Scope"). A reload of
+  plugins that Hermes runs in the launch profile's scope can start its feed, with its own key
+- on a gateway that does not multiplex, the key is read from the process environment, as before.
+  Hermes multiplexes when it finds more than one profile at start, and with a single one too when
+  `gateway.multiplex_profiles` is `true` in `config.yaml`; Hermes writes that `true` itself once
+  it has multiplexed. Before updating from 1.1.3 with the feed on, look for that line
 
 A widget tells freshness by `collected_at`, as the message does by its top line: the server
 serves the last document it was given, so a loop that stopped leaves an old `collected_at`, never
@@ -796,15 +802,15 @@ carry the full story.
   character, which a header cannot carry; nothing is requested then. `config.yaml`, which can
   hold API keys (`delegation.api_key` and the like), is parsed whole, so such values pass through
   memory unused; none is shown, logged or kept.
-- Scope. A gateway that serves one profile reads the process environment. On a gateway that
-  multiplexes profiles `get_secret` answers in the profile scope the dashboard's loop was started
+- Scope. A gateway that does not multiplex profiles reads the process environment. On one that
+  does, `get_secret` answers in the profile scope the dashboard's loop was started
   in: Hermes connects a secondary profile's adapter inside that profile's scope and the launch
   profile's outside any, so a secondary profile's dashboard reads its own keys, and on the launch
   profile's dashboard a keyed source shows no data with `key not readable outside a profile
   scope` and the feed stays off with the same reason. Names Hermes treats as process-wide
   (`TERMINAL_*`, `HERMES_TELEGRAM_*`, `PATH` and the like) come from the process environment even
-  there, one value for every profile: give a `key_env` another name. The limits facade looks up
-  Claude's
+  there, one value for every profile: the feed refuses a `key_env` that starts with
+  `HERMES_TELEGRAM_`, `HERMES_KANBAN_` or `TERMINAL_`. The limits facade looks up Claude's
   login the same way, so on the launch profile's dashboard of a multiplexing gateway Claude only
   ever gets the facade's empty answer; there no provider is taken as not configured by its
   silence, and a silent one keeps its `no data` line with the reason ("Limits: three kinds that
@@ -1164,8 +1170,8 @@ Deploying on a gateway (Hermes 0.22.2 or newer, the floor above):
    | `rich` | `HERMES_DASHBOARD_PROBE_RICH` | does nothing since 1.1.1: the rich view is retired ("Rich view: retired in 1.1.1" under "The plugin"). Set to `1`/`true`/`yes`/`on`, it is named once in the journal at start; the screen is HTML or plain either way |
    | `memory` | `HERMES_DASHBOARD_PROBE_MEMORY` | default on; `0`/`false`/`no`/`off` turns the memory section off, no event and no details lines (the details then say `Memory: off in the dashboard settings`); see "The memory section" |
    | `cron_notes` | (config only, a mapping) | job id → label, the owner's name for a cron job: the label replaces the job's name under "Needs attention", in the cron list and in cron's lines under it (and in the cron table of the rich view, retired in 1.1.1). Sanitized like a name (a secret, a path or a chat id typed into it is masked) and whole up to 80 characters; an entry whose id or label is not a non-empty string is skipped, anything but a mapping is ignored with a warning; the fallback tick reads the same mapping from its JSON config; see "The cron line" |
-   | `feed` | (config only, a mapping) | optional, off by default (1.1.3): the feed of the phone widgets on `127.0.0.1`. `port`, a whole number from 1024 to 65535; `theme`, one of `telegram` (the default), `midnight`, `ember`, `mono`, `neon`, another theme is `telegram` with a warning; `key_env`, the name of the variable holding the key, `HERMES_DASHBOARD_FEED_KEY` by default, written out so the engine keeps it out of the agent's terminal ("Secrets"). Serves only with the key below; a `feed` that is not a mapping, a bad port, or a `key_env` that is not a variable name or names a bot token's variable, is no feed with a warning. Unset, the plugin listens on no port; see "On your phone's home screen" |
-   | (environment only) | `HERMES_DASHBOARD_FEED_KEY`, or the name `feed.key_env` gives | the feed's key, 32 characters or more (`openssl rand -hex 32`); looked up with Hermes' `get_secret` when the feed starts, not read from the settings: the process environment on a gateway that serves one profile, the profile's own `.env` for a served profile (1.1.4); without it a `feed` serves nothing, with a warning |
+   | `feed` | (config only, a mapping) | optional, off by default (1.1.3): the feed of the phone widgets on `127.0.0.1`. `port`, a whole number from 1024 to 65535; `theme`, one of `telegram` (the default), `midnight`, `ember`, `mono`, `neon`, another theme is `telegram` with a warning; `key_env`, the name of the variable holding the key, `HERMES_DASHBOARD_FEED_KEY` by default, written out so the engine keeps it out of the agent's terminal ("Secrets"). Serves only with the key below; a `feed` that is not a mapping, a bad port, or a `key_env` that is not a variable name or names a bot token's variable or one Hermes shares between profiles, is no feed with a warning. Unset, the plugin listens on no port; see "On your phone's home screen" |
+   | (environment only) | `HERMES_DASHBOARD_FEED_KEY`, or the name `feed.key_env` gives | the feed's key, 32 characters or more (`openssl rand -hex 32`); looked up with Hermes' `get_secret` when the feed starts, not read from the settings: the process environment on a gateway that does not multiplex profiles, the profile's own `.env` for a served profile on one that does (1.1.4); without it a `feed` serves nothing, with a warning |
 
    `cron_notes` takes the job's `id` from `cron/jobs.json`; quote an id YAML would read as a
    number:

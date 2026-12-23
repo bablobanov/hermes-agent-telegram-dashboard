@@ -708,6 +708,12 @@ def test_a_feed_that_cannot_say_unavailable_keeps_the_last_body(
             "telegram",
             "probe: feed key_env names a bot token variable; the feed is off",
         ),
+        (
+            {"port": 8791, "key_env": "HERMES_TELEGRAM_FEED_KEY"},
+            None,
+            "telegram",
+            "probe: feed key_env names a variable Hermes shares between profiles; the feed is off",
+        ),
     ],
     ids=[
         "port-text",
@@ -719,6 +725,7 @@ def test_a_feed_that_cannot_say_unavailable_keeps_the_last_body(
         "key-env-number",
         "key-env-not-a-name",
         "key-env-bot-token",
+        "key-env-shared",
     ],
 )
 def test_bad_feed_settings_fall_back(
