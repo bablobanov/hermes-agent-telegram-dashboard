@@ -14,6 +14,7 @@ is importable.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import http.client
 import importlib
 import json
@@ -23,8 +24,10 @@ import socket
 import sys
 import textwrap
 import threading
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import Awaitable, Callable, Iterator, Mapping
+from contextvars import ContextVar
 from pathlib import Path
+from types import ModuleType
 from typing import Any
 
 import pytest
@@ -41,6 +44,11 @@ KEY_MISSING = "feed: set HERMES_DASHBOARD_FEED_KEY (32+ characters) to serve the
 OWN_KEY_ENV = "PHONE_FEED_KEY"
 KEY_ENV_NOT_A_NAME = "probe: feed key_env is not a variable name; the feed is off"
 SHORT_KEY = "short-feed-key-xyz"
+# The key in the gateway process's environment, the launch profile's: no other profile's feed opens
+# with it (1.1.4).
+PROCESS_KEY = "p" * 64
+SECRET_SCOPE = "agent.secret_scope"
+BindScope = Callable[[Mapping[str, str], Path], contextlib.AbstractContextManager[None]]
 # A warning: neither the default nor the unknown of a document with no screen behind it.
 STATE = all_states()[2]
 
@@ -63,6 +71,57 @@ def runtimes() -> Iterator[list[Any]]:
     yield made
     for runtime in made:
         runtime.retire()
+
+
+def _stand_in_scopes() -> ModuleType:
+    """What ``agent.secret_scope`` does on a gateway that multiplexes profiles, for the runs with
+    no engine: a scope's own value, never the process environment's, and an error outside any."""
+    bound: ContextVar[Mapping[str, str] | None] = ContextVar("bound", default=None)
+
+    class UnscopedSecretError(RuntimeError):
+        pass
+
+    def get_secret(name: str, default: str | None = None) -> str | None:
+        secrets = bound.get()
+        if secrets is None:
+            raise UnscopedSecretError(name)
+        return secrets.get(name, default)
+
+    module = ModuleType(SECRET_SCOPE)
+    vars(module).update(
+        UnscopedSecretError=UnscopedSecretError,
+        get_secret=get_secret,
+        set_secret_scope=lambda secrets, profile_home: bound.set(secrets),
+        reset_secret_scope=bound.reset,
+        set_multiplex_active=lambda active: None,
+    )
+    return module
+
+
+@pytest.fixture
+def profile_scope(monkeypatch: pytest.MonkeyPatch) -> Iterator[BindScope]:
+    """A gateway that multiplexes profiles, by the engine's own ``agent.secret_scope`` where it is
+    importable: ``with profile_scope(secrets, home)`` is the scope the engine connects a served
+    profile's adapter in, no ``with`` is the launch profile's connect, outside any."""
+    try:
+        scope = importlib.import_module(SECRET_SCOPE)
+    except ModuleNotFoundError:
+        scope = _stand_in_scopes()
+        monkeypatch.setitem(sys.modules, SECRET_SCOPE, scope)
+
+    @contextlib.contextmanager
+    def bind(secrets: Mapping[str, str], home: Path) -> Iterator[None]:
+        token = scope.set_secret_scope(secrets, profile_home=str(home))
+        try:
+            yield
+        finally:
+            scope.reset_secret_scope(token)
+
+    scope.set_multiplex_active(True)
+    try:
+        yield bind
+    finally:
+        scope.set_multiplex_active(False)
 
 
 def _settings(
@@ -256,6 +315,135 @@ def test_a_missing_key_names_the_variable_key_env_names(
     said = [record.getMessage() for record in _feed_lines(caplog)]
     assert said == [f"feed: set {OWN_KEY_ENV} (32+ characters) to serve the feed"]
     assert runtime.feed is None and not _feed_threads()
+
+
+def _opened_by(port: int, keys: Mapping[str, str]) -> list[str]:
+    """Whose keys open the feed on ``port``."""
+    return [owner for owner, key in keys.items() if _get(port, key)[0] == 200]
+
+
+def test_a_profile_s_feed_opens_with_that_profile_s_key_only(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    runtimes: list[Any],
+    profile_scope: BindScope,
+) -> None:
+    """The catalog review of 1.1.3 (hermes-agent#174106): one gateway, two profiles, each with a
+    key of its own under the same variable, and the launch profile's in the process environment.
+    Each feed opens with its own profile's key, never with the other's or the process's."""
+    keys = {"a": "a" * 64, "b": "b" * 64, "process": PROCESS_KEY}
+    ports = {"a": free_port(), "b": free_port()}
+
+    async def scenario() -> None:
+        started = []
+        for name, port in ports.items():
+            home = tmp_path / name
+            home.mkdir()
+            settings = _settings(monkeypatch, home, key=PROCESS_KEY, feed={"port": port})
+            runtime = _register(load_plugin(), FakeContext(settings), runtimes)
+            with profile_scope({feed_server.KEY_ENV: keys[name]}, home):
+                runtime.wire(object(), FakeAdapter())
+            started.append(runtime)
+        opened = {name: await asyncio.to_thread(_opened_by, ports[name], keys) for name in ports}
+        for runtime in started:
+            runtime.task.cancel()
+        assert opened == {"a": ["a"], "b": ["b"]}
+
+    with caplog.at_level("DEBUG", logger=LOGGER):
+        asyncio.run(scenario())
+    assert not [owner for owner, key in keys.items() if key in caplog.text]
+
+
+def test_a_profile_without_a_key_of_its_own_starts_no_feed(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    runtimes: list[Any],
+    profile_scope: BindScope,
+) -> None:
+    """A served profile whose own secrets have no key is a profile with no key: the process's one
+    is not taken in its place."""
+    settings = _settings(monkeypatch, tmp_path, key=PROCESS_KEY, feed={"port": free_port()})
+    with caplog.at_level("DEBUG", logger=LOGGER):
+        runtime = _register(load_plugin(), FakeContext(settings), runtimes)
+        with profile_scope({"OTHER": "value"}, tmp_path):
+            _wired(runtime, FakeAdapter(), lambda: asyncio.sleep(0))
+
+    assert [record.getMessage() for record in _feed_lines(caplog)] == [KEY_MISSING]
+    assert runtime.feed is None and not _feed_threads()
+
+
+def test_a_reload_reads_the_key_in_the_scope_of_the_profile_it_registers(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    runtimes: list[Any],
+    profile_scope: BindScope,
+) -> None:
+    """A takeover starts the feed from a callback on the gateway loop, not from ``connect()``: it
+    runs in the context ``register()`` ran in, the reloaded profile's scope."""
+    port = free_port()
+    keys = {"own": KEY, "process": PROCESS_KEY}
+    ctx = FakeContext(_settings(monkeypatch, tmp_path, key=PROCESS_KEY, feed={"port": port}))
+    first = _register(load_plugin(), ctx, runtimes)
+
+    async def scenario() -> None:
+        with profile_scope({feed_server.KEY_ENV: KEY}, tmp_path):
+            first.wire(object(), FakeAdapter())
+        first.retire()  # the engine's unload
+        with profile_scope({feed_server.KEY_ENV: KEY}, tmp_path):
+            second = await asyncio.to_thread(_register, load_plugin(), ctx, runtimes)
+        await until(lambda: second.feed is not None)
+        opened = await asyncio.to_thread(_opened_by, port, keys)
+        second.task.cancel()
+        assert opened == ["own"]
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    ("failure", "reason"),
+    [
+        (None, "key not readable outside a profile scope"),
+        (ValueError(PROCESS_KEY), "key lookup failed: ValueError"),
+    ],
+    ids=["outside-any-scope", "the-lookup-raises"],
+)
+def test_a_key_lookup_that_fails_starts_no_feed(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    runtimes: list[Any],
+    profile_scope: BindScope,
+    failure: Exception | None,
+    reason: str,
+) -> None:
+    """The lookup fails inside Hermes (outside any scope, as the launch profile connects on a
+    multiplexing gateway, or any other error): the port is not opened with the process's key
+    instead, one WARNING says why, never the value, and the screen goes on."""
+    if failure is not None:
+
+        def broken(name: str, default: str | None = None) -> str | None:
+            raise failure
+
+        monkeypatch.setattr(sys.modules[SECRET_SCOPE], "get_secret", broken)
+    port = free_port()
+    settings = _settings(monkeypatch, tmp_path, key=PROCESS_KEY, feed={"port": port})
+    with caplog.at_level("DEBUG", logger=LOGGER):
+        runtime = _register(load_plugin(), FakeContext(settings), runtimes)
+        adapter = FakeAdapter()
+
+        async def scenario() -> None:
+            await until(lambda: len(adapter.html_edits) >= 2)
+            with socket.socket() as probe:
+                probe.bind(("127.0.0.1", port))  # the port is free
+            assert runtime.feed is None and not _feed_threads()
+
+        _wired(runtime, adapter, scenario)
+
+    said = [record.getMessage() for record in _feed_lines(caplog)]
+    assert said == [f"feed: HERMES_DASHBOARD_FEED_KEY not read ({reason}); the feed is off"]
+    assert PROCESS_KEY not in caplog.text
 
 
 @pytest.mark.parametrize(
@@ -520,6 +708,12 @@ def test_a_feed_that_cannot_say_unavailable_keeps_the_last_body(
             "telegram",
             "probe: feed key_env names a bot token variable; the feed is off",
         ),
+        (
+            {"port": 8791, "key_env": "HERMES_TELEGRAM_FEED_KEY"},
+            None,
+            "telegram",
+            "probe: feed key_env names a variable Hermes shares between profiles; the feed is off",
+        ),
     ],
     ids=[
         "port-text",
@@ -531,6 +725,7 @@ def test_a_feed_that_cannot_say_unavailable_keeps_the_last_body(
         "key-env-number",
         "key-env-not-a-name",
         "key-env-bot-token",
+        "key-env-shared",
     ],
 )
 def test_bad_feed_settings_fall_back(

@@ -189,31 +189,32 @@ def http_get(url: str, headers: dict[str, str], timeout: float) -> tuple[int, by
         return int(exc.code), b""
 
 
-class _KeyUnavailable(Exception):
+class KeyUnavailable(Exception):
     """No key to send; ``args[0]`` is the reason for the item (never an engine text, never any
     part of the key)."""
 
 
-def _read_key(name: str) -> str:
-    """The value of ``name`` through the engine's ``get_secret``, imported at call time.
+def read_secret(name: str) -> str:
+    """The value of ``name`` through the engine's ``get_secret``, imported at call time: a
+    source's key, and the feed's since 1.1.4 (``feed_server.read_key``).
 
     The process environment only when the engine module does not exist at all (the standalone
-    CLI, CI). Raises ``_KeyUnavailable`` with the public reason otherwise; never anything else.
+    CLI, CI). Raises ``KeyUnavailable`` with the public reason otherwise; never anything else.
     """
     try:
         module = importlib.import_module(SECRET_SCOPE_MODULE)
     except ModuleNotFoundError as exc:
         if exc.name in ("agent", SECRET_SCOPE_MODULE):
             return os.environ.get(name, "")
-        raise _KeyUnavailable(f"key lookup failed: {type(exc).__name__}") from None
+        raise KeyUnavailable(f"key lookup failed: {type(exc).__name__}") from None
     except Exception as exc:
-        raise _KeyUnavailable(f"key lookup failed: {type(exc).__name__}") from None
+        raise KeyUnavailable(f"key lookup failed: {type(exc).__name__}") from None
     try:
         key: Any = module.get_secret(name, "")
     except Exception as exc:
         if _is_unscoped(module, exc):
-            raise _KeyUnavailable(UNSCOPED_REFUSAL) from None
-        raise _KeyUnavailable(f"key lookup failed: {type(exc).__name__}") from None
+            raise KeyUnavailable(UNSCOPED_REFUSAL) from None
+        raise KeyUnavailable(f"key lookup failed: {type(exc).__name__}") from None
     return key if isinstance(key, str) else ""
 
 
@@ -231,19 +232,19 @@ def _is_unscoped(module: object, exc: Exception) -> bool:
 
 
 def _source_key(name: str, environ: Mapping[str, str] | None) -> str:
-    """The key to send for ``key_env`` ``name``; ``_KeyUnavailable`` with the public reason
+    """The key to send for ``key_env`` ``name``; ``KeyUnavailable`` with the public reason
     when there is none to send. The reason never carries any part of the value."""
     # read_sources refuses these names already; checked again so that an entry built any
     # other way cannot read a bot token either.
     if is_bot_token_variable(name):
-        raise _KeyUnavailable(BOT_TOKEN_REFUSAL)
-    key = _read_key(name) if environ is None else environ.get(name, "")
+        raise KeyUnavailable(BOT_TOKEN_REFUSAL)
+    key = read_secret(name) if environ is None else environ.get(name, "")
     if not key:
-        raise _KeyUnavailable(f"{name} not set")
+        raise KeyUnavailable(f"{name} not set")
     if not _header_safe(key):
-        raise _KeyUnavailable(KEY_CHARACTERS_REFUSAL)
+        raise KeyUnavailable(KEY_CHARACTERS_REFUSAL)
     if len(key) < KEY_PIECE:
-        raise _KeyUnavailable(KEY_SHORT_REFUSAL)
+        raise KeyUnavailable(KEY_SHORT_REFUSAL)
     return key
 
 
@@ -273,7 +274,7 @@ def fetch_item(
     if source.key_env:
         try:
             key = _source_key(source.key_env, environ)
-        except _KeyUnavailable as unavailable:
+        except KeyUnavailable as unavailable:
             item["reason"] = str(unavailable)
             return item
         headers["Authorization"] = f"Bearer {key}"

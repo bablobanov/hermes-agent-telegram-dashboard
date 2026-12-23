@@ -82,15 +82,16 @@ the tick sends a new one, as for a lost message.
 The feed of the phone widgets (1.1.3), off unless the config entry sets ``feed`` (a port, a
 theme, ``key_env``) and the variable ``key_env`` names (``HERMES_DASHBOARD_FEED_KEY`` unless set)
 holds the key: a loopback server (``feed_server``) answers a keyed request with the main screen
-as JSON (``feed``). The setting names the variable because the engine reads the raw config: from
-Hermes 0.23.2 its terminal keeps a variable a ``key_env`` field points at out of the commands the
-agent runs. It starts where a registration
-starts its loop (``_start``: the first wire, a takeover), never in ``register()``: every Hermes
-process that loads plugins registers them (a CLI chat, ``hermes plugins``), only the gateway runs
-the loop, so only the gateway binds the port and names a missing key. A reconnect keeps the
-server, the unload closes it, and the next registration binds the port again and serves its
-profile's last document at once (the documents outlive a reload, each kept with the profile that
-published it: a port another profile used says ``waiting`` until this profile publishes). Every
+as JSON (``feed``). The key is looked up with the engine's ``get_secret`` (1.1.4), so it is the
+one of the profile the feed belongs to; a lookup that fails leaves the feed off. The setting
+names the variable because the engine reads the raw config: from Hermes 0.23.2 its terminal keeps
+a variable a ``key_env`` field points at out of the commands the agent runs. It starts where a
+registration starts its loop (``_start``: the first wire, a takeover), never in ``register()``:
+every Hermes process that loads plugins registers them (a CLI chat, ``hermes plugins``), only the
+gateway runs the loop, so only the gateway binds the port and names a missing key. A reconnect
+keeps the server, the unload closes it, and the next registration binds the port again and serves
+its profile's last document at once (the documents outlive a reload, each kept with the profile
+that published it: a port another profile used says ``waiting`` until this profile publishes). Every
 tick that composes publishes the screen's document, or ``unavailable`` with the notice's reason;
 a failure in the feed's code publishes ``unavailable`` with its class and never touches the
 screen. A tick that waits for the Telegram adapter composes nothing, so the document stops
@@ -265,6 +266,8 @@ DEFAULT_FEED_KEY_ENV = "HERMES_DASHBOARD_FEED_KEY"
 # The plugin's line, with the variable's name, when ``feed_server.read_key`` gives no key (absent,
 # blank or too short).
 FEED_KEY_MISSING = "feed: set %s (32+ characters) to serve the feed"
+# Its line when the lookup itself failed inside Hermes, with the reason (never the value).
+FEED_KEY_UNREAD = "feed: %s not read (%s); the feed is off"
 # The Bot API name of the parse mode, passed as a string: ``telegram.constants.ParseMode.HTML``
 # is that string, and importing it would tie the plugin to the engine's PTB.
 HTML_PARSE_MODE = "HTML"
@@ -1696,14 +1699,20 @@ class ProbeRuntime:
 
     def _start_feed(self, port: int) -> None:
         """The key read at this moment from the variable the setting names (``read_key``, which
-        warns of a short one): none is one WARNING naming the variable (``FEED_KEY_MISSING``). A
-        busy port is ``start``'s own WARNING. A server that started while this registration was
-        unloaded on another thread closes again."""
+        warns of a short one), in the scope this registration's adapter was connected in or, in a
+        takeover, ``register()`` ran in: this profile's. None is one WARNING naming the variable
+        (``FEED_KEY_MISSING``), and so is a lookup that failed (``FEED_KEY_UNREAD``). A busy port
+        is ``start``'s own WARNING. A server that started while this registration was unloaded on
+        another thread closes again."""
         api = import_feed()
         if api is None:
             return
         name = self.settings.feed_key_env
-        key = api.feed_server.read_key(os.environ, name)
+        try:
+            key = api.feed_server.read_key(name)
+        except api.feed_server.KeyUnavailable as unavailable:
+            logger.warning(FEED_KEY_UNREAD, name, unavailable)
+            return
         if key is None:
             logger.warning(FEED_KEY_MISSING, name)
             return

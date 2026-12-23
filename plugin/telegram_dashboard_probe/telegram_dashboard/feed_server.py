@@ -25,8 +25,8 @@ until this profile's first publish, never that profile's document to this one's 
 is published from the gateway's event loop and read from the handler threads: swapping an
 immutable ``(owner, bytes)`` pair in a dict needs no lock.
 
-Standard library only; of the package, only the rule of a ``key_env`` (``external``) is
-imported here, and ``feed.py`` is not.
+Standard library only; of the package, only the rule of a ``key_env`` and the engine's lookup of
+a key (``external``) are imported here, and ``feed.py`` is not.
 """
 
 from __future__ import annotations
@@ -39,12 +39,12 @@ import socketserver
 import sys
 import threading
 import types
-from collections.abc import Mapping
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import parse_qsl
 
-from .external import variable_problem
+from .external import KeyUnavailable as KeyUnavailable
+from .external import read_secret, variable_problem
 
 logger = logging.getLogger("hermes.plugins.telegram_dashboard_probe")
 
@@ -52,6 +52,10 @@ FEED_PATH = "/v1/feed"
 KEY_ENV = "HERMES_DASHBOARD_FEED_KEY"
 HOST = "127.0.0.1"
 MIN_KEY_LENGTH = 32
+# Hermes keeps variables of these names for the whole process: ``get_secret`` answers them from the
+# process environment in any profile's scope, so a key under one would open every profile's feed.
+SHARED_PREFIXES = ("HERMES_KANBAN_", "HERMES_TELEGRAM_", "TERMINAL_")
+SHARED_REFUSAL = "key_env names a variable Hermes shares between profiles"
 SOCKET_TIMEOUT_SECONDS = 5.0
 HOLDER_MODULE = "_telegram_dashboard_probe_feed"
 THREAD_NAME = "telegram-dashboard-feed"
@@ -71,20 +75,29 @@ def valid_port(value: object) -> int | None:
 def key_env_problem(name: object) -> str | None:
     """Why ``name`` cannot be the setting's ``key_env``, by the rule and in the words of a
     ``limits_sources`` entry's (``external.variable_problem``): not a variable name, or a bot
-    token's variable. ``None`` when it can name the key's variable."""
-    return variable_problem(name)
+    token's variable; and, for the feed alone, a variable Hermes shares between profiles
+    (``SHARED_PREFIXES``, 1.1.4). ``None`` when it can name the key's variable."""
+    problem = variable_problem(name)
+    if problem is None and str(name).startswith(SHARED_PREFIXES):
+        return SHARED_REFUSAL
+    return problem
 
 
-def read_key(environ: Mapping[str, str], name: str = KEY_ENV) -> str | None:
+def read_key(name: str = KEY_ENV) -> str | None:
     """The key from the variable ``name`` (the setting's ``key_env``, ``KEY_ENV`` unless set),
     stripped; ``None`` when absent or shorter than ``MIN_KEY_LENGTH``, a short one with one
     WARNING that names the variable and the rule, never the value.
+
+    Looked up with the engine's ``get_secret``, as a ``limits_sources`` key is
+    (``external.read_secret``): the value of the profile in whose scope this is called, never
+    another profile's (1.1.4). ``KeyUnavailable``, with the public reason, when the lookup fails
+    inside Hermes; the process environment is not read in its place.
 
     The setting names the variable, not only the plugin, because the engine reads the raw config:
     from Hermes 0.23.2 the local terminal keeps every variable a ``*key_env`` field of
     ``config.yaml`` points at out of the commands the agent runs, so the key never reaches the
     agent's terminal (``printenv``) when the setting is written out."""
-    key = environ.get(name, "").strip()
+    key = read_secret(name).strip()
     if not key:
         return None
     if len(key) < MIN_KEY_LENGTH:
